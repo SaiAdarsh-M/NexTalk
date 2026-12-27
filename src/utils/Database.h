@@ -1,39 +1,37 @@
-#ifndef DATABASE_H
-#define DATABASE_H
+#pragma once
 
 #include <sqlite3.h>
-
 #include <string>
-#include <utility>
 #include <vector>
-
-using namespace std;
+#include <optional>
 
 class Database {
- private:
-  sqlite3* db;
-
- public:
-  Database();
+  sqlite3* db = nullptr;
+  std::string dummyHash;
+  void exec(const char* sql);
+  void migrate();
+public:
+  explicit Database(const std::string& path = "chat.db");
   ~Database();
+  Database(const Database&) = delete;
+  Database& operator=(const Database&) = delete;
 
-  void insertMessage(string id, string sender, string receiver, string content);
-  void setActiveChat(string user, string chat);
-  vector<vector<string>> getMessages();  // ✅ UPDATED
-  vector<string> getUsers();
-  bool isMessageOwner(string id, string user);
-  void markAllSeen(string user);
-  void deleteForMe(string messageId, string user);
-  void deleteForEveryone(string messageId);
-  void markSeen(string id);
-  void markAllSeen(string sender, string receiver);
-  void insertUser(string name);
-  void insertUserWithPassword(string user, string pass);
-  bool validateUser(string user, string pass);
-  void deleteUser(const std::string& user);
-  void deleteAllMessagesOfUser(const std::string& user);
-  void updatePassword(string user, string newPass);
-  sqlite3* getDB();
+  bool registerUser(const std::string& user, const std::string& password);
+  bool validateUser(const std::string& user, const std::string& password);
+  bool userExists(const std::string& user);
+  bool updatePassword(const std::string& user, const std::string& password);
+  void deleteAccount(const std::string& user);
+  std::vector<std::string> getUsers();
+
+  // The actor is always supplied by the server's authenticated session.
+  bool insertMessage(const std::string& id, const std::string& sender,
+                     const std::string& receiver, const std::string& content);
+  std::vector<std::vector<std::string>> getMessages(const std::string& actor);
+  std::optional<std::string> messagePeer(const std::string& id, const std::string& actor);
+  bool markSeen(const std::string& id, const std::string& actor);
+  void markAllSeen(const std::string& actor, const std::string& peer);
+  void markDelivered(const std::string& id, const std::string& actor);
+  bool deleteForMe(const std::string& id, const std::string& actor);
+  bool deleteForEveryone(const std::string& id, const std::string& actor);
+  void setActiveChat(const std::string& actor, const std::string& peer);
 };
-
-#endif
