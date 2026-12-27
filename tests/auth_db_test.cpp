@@ -1,4 +1,5 @@
 #include "../src/security/Auth.h"
+#include "../src/security/Mfa.h"
 #include "../src/utils/Database.h"
 #include <cassert>
 #include <iostream>
@@ -8,6 +9,13 @@
 
 int main() {
   auth::initialize();
+  const std::string rfcSeed="12345678901234567890";
+  assert(auth::totp(rfcSeed,1)=="287082"); // RFC 6238 test vector, six digits
+  assert(auth::matchTotp(rfcSeed,"287082",-1,59)==1);
+  assert(!auth::matchTotp(rfcSeed,"287082",1,59));
+  auth::MfaCipher cipher(auth::randomHex()); auto encrypted=cipher.encrypt(rfcSeed,"alice");
+  assert(encrypted.find(rfcSeed)==std::string::npos && cipher.decrypt(encrypted,"alice")==rfcSeed);
+  bool rejected=false;try{cipher.decrypt(encrypted,"bob");}catch(const std::exception&){rejected=true;}assert(rejected);
   const std::string a="correct horse battery staple", b="another long password";
   auto h=auth::hashPassword(a);
   assert(h.rfind("$argon2id$",0)==0 && h!=auth::hashPassword(a));
@@ -44,6 +52,22 @@ int main() {
   {
     Database db(path);
     assert(db.healthy());
+    assert(db.registerUser("pending",a,"pending@example.invalid"));
+    assert(!db.validateUser("pending",a) && db.validateUser("pending",a,true));
+    assert(!db.userExists("pending"));
+    auto verify=auth::tokenDigest(auth::randomHex());
+    assert(db.setEmailVerification("pending","pending@example.invalid",verify));
+    assert(!db.verifyEmail(auth::randomHex()) && db.verifyEmail(verify) && !db.verifyEmail(verify));
+    assert(db.emailVerified("pending") && db.validateUser("pending",a));
+    auto recovery=auth::tokenDigest(auth::randomHex());assert(db.setRecovery("pending",recovery));
+    assert(db.enableMfa("pending",cipher.encrypt(rfcSeed,"pending"),1));
+    assert(!db.consumeMfa("pending",1) && db.consumeMfa("pending",2));
+    auto reset=auth::tokenDigest(auth::randomHex());assert(db.issueEmailReset("pending",reset)=="pending@example.invalid");
+    assert(db.consumeEmailReset(reset,b)=="pending" && !db.consumeEmailReset(reset,a));
+    assert(db.validateUser("pending",b) && !db.accountSecurity("pending").mfaCipher.empty());
+    assert(db.resetWithRecovery("pending",recovery,a) && !db.resetWithRecovery("pending",recovery,b));
+    assert(db.validateUser("pending",a) && db.accountSecurity("pending").mfaCipher.empty() && !db.accountSecurity("pending").hasRecovery);
+    db.deleteAccount("pending");assert(!db.emailVerified("pending"));
     db.audit("login","denied");
     db.audit("login","succeeded","legacy");
     assert(db.validateUser("legacy","old-secret"));
