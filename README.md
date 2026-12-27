@@ -167,6 +167,8 @@ deployment should ship security events to a restricted external log sink.
 The CI pipeline uses a temporary production-configured Docker container
 to verify the image can start at the configured port and serve readiness.
 Dependabot tracks Docker and GitHub Actions updates; the separate frontend
-also runs an npm audit. Gitleaks scans the current tracked tree with redacted findings; Trivy reports
-HIGH/CRITICAL container vulnerabilities as a baseline, pending triage. GitHub
+also runs an npm audit. Gitleaks scans the current tracked tree with redacted findings; the only
+allowlist is the public RFC 6455 handshake example in two vendored Crow files.
+Trivy blocks HIGH/CRITICAL vulnerabilities in the minimal multi-stage runtime
+image. GitHub
 security settings and historical exposure should be reviewed separately.
