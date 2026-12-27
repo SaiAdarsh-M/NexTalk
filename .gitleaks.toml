@@ -1,0 +1,10 @@
+# Extend the default Gitleaks rules. No application files are exempted.
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Public RFC 6455 WebSocket handshake example in two vendored Crow files"
+condition = "AND"
+paths = ['''(?:^|/)Crow/(?:include/crow/websocket\.h|tests/unit_tests/test_websocket\.cpp)$''']
+regexTarget = "secret"
+regexes = ['''^dGhlIHNhbXBsZSBub25jZQ={0,2}$''']
