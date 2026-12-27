@@ -1,246 +1,211 @@
 #include "Database.h"
+#include "../security/Auth.h"
 
-#include <iostream>
+#include <stdexcept>
 #include <utility>
-#include <vector>
 
-static int messageCallback(void* data, int argc, char** argv, char**) {
-  auto* msgs = static_cast<vector<vector<string>>*>(data);
-
-  vector<string> row;
-
-  for (int i = 0; i < argc; i++) {
-    if (argv && argv[i]) {
-      row.push_back(string(argv[i]));
-    } else {
-      row.push_back("");
+namespace {
+class Statement {
+  sqlite3_stmt* stmt = nullptr;
+public:
+  Statement(sqlite3* db, const char* sql) {
+    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+      sqlite3_finalize(stmt);
+      throw std::runtime_error("Database statement preparation failed");
     }
   }
-
-  while (row.size() < 7) {
-    row.push_back("");
+  ~Statement() { sqlite3_finalize(stmt); }
+  Statement(const Statement&) = delete;
+  Statement& operator=(const Statement&) = delete;
+  void bind(int i, const std::string& v) {
+    if (sqlite3_bind_text(stmt, i, v.data(), static_cast<int>(v.size()), SQLITE_TRANSIENT) != SQLITE_OK)
+      throw std::runtime_error("Database parameter binding failed");
   }
-
-  msgs->push_back(row);
-  return 0;
-}
-static int ownerCallback(void* data, int argc, char** argv, char**) {
-  if (argc > 0 && argv && argv[0]) {
-    *(string*)data = string(argv[0]);
+  void bindNull(int i) {
+    if (sqlite3_bind_null(stmt, i) != SQLITE_OK) throw std::runtime_error("Database bind failed");
   }
-  return 0;
-}
-
-Database::Database() {
-  if (sqlite3_open("chat.db", &db)) {
-    cout << "Error opening database\n";
+  bool row() {
+    int rc = sqlite3_step(stmt);
+    if (rc != SQLITE_ROW && rc != SQLITE_DONE) throw std::runtime_error("Database query failed");
+    return rc == SQLITE_ROW;
   }
-  cout << "🔥 Constructor running\n";
-  // ✅ CREATE TABLE IF NOT EXISTS
-  string sql =
-      "CREATE TABLE IF NOT EXISTS messages ("
-      "id TEXT PRIMARY KEY, "
-      "sender TEXT, "
-      "receiver TEXT, "
-      "content TEXT, "
-      "timestamp TEXT, "
-      "status TEXT, "
-      "deleted_for TEXT, "
-      "is_deleted INTEGER DEFAULT 0);";
-
-  char* errMsg;
-  if (sqlite3_exec(db, sql.c_str(), 0, 0, &errMsg)) {
-    cout << "Table creation failed\n";
-  } else {
-    cout << "Table ready" << endl;
+  void done() {
+    if (sqlite3_step(stmt) != SQLITE_DONE) throw std::runtime_error("Database write failed");
   }
-
-  string sql2 =
-      "CREATE TABLE IF NOT EXISTS user_sessions ("
-      "user TEXT PRIMARY KEY, "
-      "active_chat TEXT);";
-
-  sqlite3_exec(db, sql2.c_str(), 0, 0, 0);
-
-  string sqlUsers =
-      "CREATE TABLE IF NOT EXISTS users ("
-      "name TEXT PRIMARY KEY, "
-      "password TEXT);";
-
-  sqlite3_exec(db, sqlUsers.c_str(), 0, 0, 0);
-}
-Database::~Database() {
-  sqlite3_close(db);
-}
-
-bool Database::isMessageOwner(string id, string user) {
-  string query = "SELECT sender FROM messages WHERE id='" + id + "';";
-
-  string owner = "";
-
-  char* errMsg = nullptr;
-
-  if (sqlite3_exec(db, query.c_str(), ownerCallback, &owner, &errMsg)) {
-    cout << "❌ Error in isMessageOwner: " << errMsg << endl;
-    sqlite3_free(errMsg);
-    return false;
+  std::string text(int col) const {
+    const auto* p = sqlite3_column_text(stmt, col);
+    return p ? std::string(reinterpret_cast<const char*>(p), sqlite3_column_bytes(stmt, col)) : "";
   }
-
-  return !owner.empty() && owner == user;
+};
 }
-void Database::insertMessage(string id, string sender, string receiver, string content) {
-  string sql =
-      "INSERT INTO messages (id, sender, receiver, content, timestamp, status, deleted_for, "
-      "is_deleted) "
-      "VALUES ('" +
-      id + "', '" + sender + "', '" + receiver + "', '" + content +
-      "', datetime('now'), 'sent', '', 0);";
-  char* errMsg;
-  if (sqlite3_exec(db, sql.c_str(), 0, 0, &errMsg)) {
-    cout << "Insert failed: " << errMsg << endl;
+
+void Database::exec(const char* sql) {
+  if (sqlite3_exec(db, sql, nullptr, nullptr, nullptr) != SQLITE_OK)
+    throw std::runtime_error("Database operation failed");
+}
+
+Database::Database(const std::string& path) {
+  auth::initialize();
+  if (sqlite3_open_v2(path.c_str(), &db, SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE | SQLITE_OPEN_FULLMUTEX, nullptr) != SQLITE_OK) {
+    sqlite3_close(db);
+    throw std::runtime_error("Unable to open database");
   }
+  try {
+    sqlite3_busy_timeout(db, 5000);
+    exec("PRAGMA secure_delete=ON;");
+    exec("PRAGMA foreign_keys=ON;");
+    migrate();
+    dummyHash = auth::hashPassword(auth::randomHex());
+  } catch (...) { sqlite3_close(db); throw; }
 }
-void Database::setActiveChat(string user, string chat) {
-  string sql = "INSERT INTO user_sessions (user, active_chat) VALUES ('" + user + "', '" + chat +
-               "') ON CONFLICT(user) DO UPDATE SET active_chat='" + chat + "';";
+Database::~Database() { sqlite3_close(db); }
 
-  sqlite3_exec(db, sql.c_str(), 0, 0, 0);
-}
-void Database::markSeen(string id) {
-  string sql = "UPDATE messages SET status='seen' WHERE id='" + id + "';";
-  sqlite3_exec(db, sql.c_str(), 0, 0, 0);
-}
-void Database::markAllSeen(string sender, string receiver) {
-  string sql =
-      "UPDATE messages SET status='seen' "
-      "WHERE sender='" +
-      receiver + "' AND receiver='" + sender + "';";
-
-  char* errMsg;
-
-  if (sqlite3_exec(db, sql.c_str(), 0, 0, &errMsg)) {
-    cout << "Failed to update seen_all\n";
-  } else {
-    cout << "All messages seen between " << sender << " and " << receiver << endl;
+void Database::migrate() {
+  exec("CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, sender TEXT, receiver TEXT,"
+       "content TEXT, timestamp TEXT, status TEXT, deleted_for TEXT, is_deleted INTEGER DEFAULT 0);");
+  exec("CREATE TABLE IF NOT EXISTS user_sessions (user TEXT PRIMARY KEY, active_chat TEXT);");
+  exec("CREATE TABLE IF NOT EXISTS users (name TEXT PRIMARY KEY, password_hash TEXT);");
+  bool legacy = false;
+  {
+    Statement s(db, "PRAGMA table_info(users);");
+    while (s.row()) if (s.text(1) == "password") legacy = true;
   }
-}
-
-vector<vector<string>> Database::getMessages() {
-  vector<vector<string>> messages;
-
-  string sql =
-      "SELECT id, sender, receiver, content, timestamp, status, deleted_for FROM messages;";
-
-  sqlite3_exec(db, sql.c_str(),
-               messageCallback,  // 🔥 THIS IS THE FIX
-               &messages, nullptr);
-
-  return messages;
-}
-vector<string> Database::getUsers() {
-  vector<string> users;
-
-  string sql = "SELECT name FROM users;";
-
-  char* errMsg = nullptr;
-
-  auto callback = [](void* data, int argc, char** argv, char**) {
-    auto* list = static_cast<vector<string>*>(data);
-
-    if (argc > 0 && argv && argv[0]) {
-      list->push_back(string(argv[0]));
-    }
-
-    return 0;
-  };
-
-  if (sqlite3_exec(db, sql.c_str(), callback, &users, &errMsg)) {
-    cout << "❌ Error fetching users: " << errMsg << endl;
-    sqlite3_free(errMsg);  // 🔥 IMPORTANT (avoid memory leak)
-  } else {
-    cout << "✅ Users fetched: " << users.size() << endl;
+  if (legacy) {
+    // Migrate existing accounts atomically. NULL/empty legacy passwords remain disabled;
+    // a caller cannot claim historical placeholder accounts or their messages.
+    exec("BEGIN IMMEDIATE;");
+    try {
+      exec("CREATE TABLE users_migrated (name TEXT PRIMARY KEY, password_hash TEXT);");
+      {
+        Statement s(db, "SELECT name, password FROM users;");
+        while (s.row()) {
+          Statement insert(db, "INSERT INTO users_migrated(name,password_hash) VALUES(?,?);");
+          insert.bind(1, s.text(0));
+          auto password = s.text(1);
+          if (auth::validPassword(password)) insert.bind(2, auth::hashPassword(password));
+          else insert.bindNull(2);
+          if (!password.empty()) sodium_memzero(password.data(), password.size());
+          insert.done();
+        }
+      }
+      exec("DROP TABLE users;");
+      exec("ALTER TABLE users_migrated RENAME TO users;");
+      exec("COMMIT;");
+    } catch (...) { sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr); throw; }
+    // Remove obsolete plaintext pages from the current DB; backups/history still need remediation.
+    exec("VACUUM;");
   }
+  // Reserve orphan identities from historical unauthenticated messaging; a new
+  // account must not inherit conversations created before registration.
+  exec("INSERT OR IGNORE INTO users(name,password_hash) "
+       "SELECT sender,NULL FROM messages WHERE sender IS NOT NULL AND sender!='';");
+  exec("INSERT OR IGNORE INTO users(name,password_hash) "
+       "SELECT receiver,NULL FROM messages WHERE receiver IS NOT NULL AND receiver!='';");
+  exec("CREATE TABLE IF NOT EXISTS hidden_messages (message_id TEXT NOT NULL, user TEXT NOT NULL,"
+       "PRIMARY KEY(message_id,user), FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE);");
+  exec("CREATE INDEX IF NOT EXISTS messages_sender ON messages(sender);");
+  exec("CREATE INDEX IF NOT EXISTS messages_receiver ON messages(receiver);");
+}
 
+bool Database::registerUser(const std::string& user, const std::string& password) {
+  if (!auth::validNewUsername(user) || !auth::validPassword(password, true)) return false;
+  Statement s(db, "INSERT INTO users(name,password_hash) VALUES(?,?) ON CONFLICT(name) DO NOTHING;");
+  s.bind(1, user); s.bind(2, auth::hashPassword(password)); s.done();
+  return sqlite3_changes(db) == 1;
+}
+bool Database::validateUser(const std::string& user, const std::string& password) {
+  if (!auth::validUsername(user) || !auth::validPassword(password)) return false;
+  Statement s(db, "SELECT password_hash FROM users WHERE name=? AND password_hash IS NOT NULL;");
+  s.bind(1, user);
+  bool found = s.row();
+  std::string hash = found ? s.text(0) : dummyHash;
+  // Also perform the expensive verification for missing users.
+  bool matches = auth::verifyPassword(password, hash);
+  return found && matches;
+}
+bool Database::userExists(const std::string& user) {
+  Statement s(db, "SELECT 1 FROM users WHERE name=? AND password_hash IS NOT NULL;");
+  s.bind(1, user); return s.row();
+}
+bool Database::updatePassword(const std::string& user, const std::string& password) {
+  if (!auth::validPassword(password, true)) return false;
+  Statement s(db, "UPDATE users SET password_hash=? WHERE name=? AND password_hash IS NOT NULL;");
+  s.bind(1, auth::hashPassword(password)); s.bind(2, user); s.done();
+  return sqlite3_changes(db) == 1;
+}
+void Database::deleteAccount(const std::string& user) {
+  exec("BEGIN IMMEDIATE;");
+  try {
+    Statement m(db, "DELETE FROM messages WHERE sender=? OR receiver=?;");
+    m.bind(1, user); m.bind(2, user); m.done();
+    Statement h(db, "DELETE FROM hidden_messages WHERE user=?;");
+    h.bind(1, user); h.done();
+    Statement a(db, "DELETE FROM user_sessions WHERE user=? OR active_chat=?;");
+    a.bind(1, user); a.bind(2, user); a.done();
+    Statement u(db, "DELETE FROM users WHERE name=?;");
+    u.bind(1, user); u.done();
+    exec("COMMIT;");
+  } catch (...) { sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr); throw; }
+}
+std::vector<std::string> Database::getUsers() {
+  Statement s(db, "SELECT name FROM users WHERE password_hash IS NOT NULL ORDER BY name;");
+  std::vector<std::string> users;
+  while (s.row()) users.push_back(s.text(0));
   return users;
 }
-
-void Database::deleteForMe(string messageId, string user) {
-  string query =
-      "UPDATE messages SET deleted_for = "
-      "CASE "
-      "WHEN deleted_for IS NULL OR deleted_for = '' THEN '" +
-      user +
-      "' "
-      "ELSE deleted_for || ',' || '" +
-      user +
-      "' "
-      "END "
-      "WHERE id='" +
-      messageId + "';";
-
-  sqlite3_exec(db, query.c_str(), 0, 0, 0);
+bool Database::insertMessage(const std::string& id, const std::string& sender,
+                             const std::string& receiver, const std::string& content) {
+  if (!userExists(sender) || !userExists(receiver) || sender == receiver ||
+      content.empty() || content.size() > 4096 || content.find('\0') != std::string::npos) return false;
+  Statement s(db, "INSERT INTO messages(id,sender,receiver,content,timestamp,status,deleted_for,is_deleted)"
+                  " VALUES(?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),'sent','',0);");
+  s.bind(1,id); s.bind(2,sender); s.bind(3,receiver); s.bind(4,content); s.done(); return true;
 }
-void Database::deleteForEveryone(string messageId) {
-  string query =
-      "UPDATE messages SET "
-      "content='This message was deleted', "
-      "is_deleted=1 "
-      "WHERE id='" +
-      messageId + "';";
-
-  char* errMsg;
-
-  if (sqlite3_exec(db, query.c_str(), 0, 0, &errMsg)) {
-    cout << "❌ Failed to delete message\n";
-  } else {
-    cout << "✅ Message marked as deleted\n";
+std::vector<std::vector<std::string>> Database::getMessages(const std::string& actor) {
+  Statement s(db, "SELECT id,sender,receiver,content,timestamp,status,deleted_for FROM messages m "
+                  "WHERE (sender=? OR receiver=?) AND NOT EXISTS "
+                  "(SELECT 1 FROM hidden_messages h WHERE h.message_id=m.id AND h.user=?) "
+                  "AND instr(','||coalesce(deleted_for,'')||',', ','||?||',')=0 "
+                  "ORDER BY timestamp,id;");
+  for (int i=1;i<=4;++i) s.bind(i,actor);
+  std::vector<std::vector<std::string>> rows;
+  while (s.row()) {
+    std::vector<std::string> row;
+    for (int i=0;i<7;++i) row.push_back(s.text(i));
+    rows.push_back(std::move(row));
   }
+  return rows;
 }
-void Database::insertUser(string name) {
-  string sql = "INSERT OR IGNORE INTO users (name) VALUES ('" + name + "');";
-  sqlite3_exec(db, sql.c_str(), 0, 0, 0);
+std::optional<std::string> Database::messagePeer(const std::string& id, const std::string& actor) {
+  Statement s(db, "SELECT sender,receiver FROM messages WHERE id=? AND (sender=? OR receiver=?);");
+  s.bind(1,id); s.bind(2,actor); s.bind(3,actor);
+  if (!s.row()) return std::nullopt;
+  return s.text(0)==actor ? s.text(1) : s.text(0);
 }
-sqlite3* Database::getDB() {
-  return db;
+bool Database::markSeen(const std::string& id, const std::string& actor) {
+  Statement s(db, "UPDATE messages SET status='seen' WHERE id=? AND receiver=? AND status!='seen';");
+  s.bind(1,id); s.bind(2,actor); s.done(); return sqlite3_changes(db)==1;
 }
-void Database::insertUserWithPassword(string user, string pass) {
-  string sql =
-      "INSERT OR IGNORE INTO users (name, password) VALUES ('" + user + "','" + pass + "');";
-  sqlite3_exec(db, sql.c_str(), 0, 0, 0);
+void Database::markAllSeen(const std::string& actor, const std::string& peer) {
+  Statement s(db, "UPDATE messages SET status='seen' WHERE receiver=? AND sender=?;");
+  s.bind(1,actor); s.bind(2,peer); s.done();
 }
-bool Database::validateUser(string user, string pass) {
-  string sql = "SELECT password FROM users WHERE name='" + user + "';";
-  string dbPass = "";
-
-  sqlite3_exec(
-      db, sql.c_str(),
-      [](void* data, int argc, char** argv, char**) {
-        if (argc > 0 && argv[0]) {
-          *(string*)data = argv[0];
-        }
-        return 0;
-      },
-      &dbPass, nullptr);
-
-  return dbPass == pass;
+void Database::markDelivered(const std::string& id, const std::string& actor) {
+  Statement s(db, "UPDATE messages SET status='delivered' WHERE id=? AND sender=? AND status='sent';");
+  s.bind(1,id); s.bind(2,actor); s.done();
 }
-void Database::deleteUser(const string& user) {
-  string query = "DELETE FROM users WHERE name='" + user + "';";
-  sqlite3_exec(db, query.c_str(), 0, 0, 0);
+bool Database::deleteForMe(const std::string& id, const std::string& actor) {
+  if (!messagePeer(id, actor)) return false;
+  Statement s(db, "INSERT INTO hidden_messages(message_id,user) VALUES(?,?) ON CONFLICT DO NOTHING;");
+  s.bind(1,id); s.bind(2,actor); s.done(); return true;
 }
-void Database::deleteAllMessagesOfUser(const string& user) {
-  string query = "DELETE FROM messages WHERE sender='" + user + "' OR receiver='" + user + "';";
-
-  sqlite3_exec(db, query.c_str(), 0, 0, 0);
+bool Database::deleteForEveryone(const std::string& id, const std::string& actor) {
+  Statement s(db, "UPDATE messages SET content='This message was deleted',is_deleted=1 "
+                  "WHERE id=? AND sender=? AND is_deleted=0;");
+  s.bind(1,id); s.bind(2,actor); s.done(); return sqlite3_changes(db)==1;
 }
-void Database::updatePassword(string user, string newPass) {
-  string query = "UPDATE users SET password='" + newPass + "' WHERE name='" + user + "';";
-
-  char* errMsg;
-
-  if (sqlite3_exec(db, query.c_str(), 0, 0, &errMsg)) {
-    cout << "❌ Failed to update password\n";
-  } else {
-    cout << "✅ Password updated in DB\n";
-  }
+void Database::setActiveChat(const std::string& actor, const std::string& peer) {
+  Statement s(db, "INSERT INTO user_sessions(user,active_chat) VALUES(?,?) "
+                  "ON CONFLICT(user) DO UPDATE SET active_chat=excluded.active_chat;");
+  s.bind(1,actor); s.bind(2,peer); s.done();
 }
