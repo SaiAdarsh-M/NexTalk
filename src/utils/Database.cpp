@@ -21,6 +21,10 @@ public:
     if (sqlite3_bind_text(stmt, i, v.data(), static_cast<int>(v.size()), SQLITE_TRANSIENT) != SQLITE_OK)
       throw std::runtime_error("Database parameter binding failed");
   }
+  void bindInt(int i, std::int64_t value) {
+    if (sqlite3_bind_int64(stmt,i,value)!=SQLITE_OK) throw std::runtime_error("Database bind failed");
+  }
+  std::int64_t integer(int col) const { return sqlite3_column_int64(stmt,col); }
   void bindNull(int i) {
     if (sqlite3_bind_null(stmt, i) != SQLITE_OK) throw std::runtime_error("Database bind failed");
   }
@@ -109,6 +113,15 @@ void Database::migrate() {
        "event_id TEXT NOT NULL UNIQUE, occurred_at TEXT NOT NULL, event TEXT NOT NULL,"
        "outcome TEXT NOT NULL, actor TEXT);");
   exec("CREATE INDEX IF NOT EXISTS security_audit_time ON security_audit(occurred_at);");
+  exec("CREATE TABLE IF NOT EXISTS account_security (user TEXT PRIMARY KEY,"
+       "recovery_digest TEXT, mfa_cipher TEXT, last_step INTEGER NOT NULL DEFAULT -1,"
+       "FOREIGN KEY(user) REFERENCES users(name) ON DELETE CASCADE);");
+  exec("CREATE TABLE IF NOT EXISTS account_email (user TEXT PRIMARY KEY,address TEXT NOT NULL,"
+       "verified INTEGER NOT NULL DEFAULT 0,required INTEGER NOT NULL DEFAULT 0,verify_digest TEXT,verify_expires INTEGER,"
+       "reset_digest TEXT,reset_expires INTEGER,FOREIGN KEY(user) REFERENCES users(name) ON DELETE CASCADE);");
+  exec("CREATE UNIQUE INDEX IF NOT EXISTS unique_verified_email ON account_email(address) WHERE verified=1;");
+  exec("CREATE UNIQUE INDEX IF NOT EXISTS email_verify_token ON account_email(verify_digest) WHERE verify_digest IS NOT NULL;");
+  exec("CREATE UNIQUE INDEX IF NOT EXISTS email_reset_token ON account_email(reset_digest) WHERE reset_digest IS NOT NULL;");
   pruneAudit();
 }
 void Database::pruneAudit() {
@@ -134,13 +147,18 @@ bool Database::healthy() {
   return true;
 }
 
-bool Database::registerUser(const std::string& user, const std::string& password) {
+bool Database::registerUser(const std::string& user, const std::string& password,const std::string& email) {
   if (!auth::validNewUsername(user) || !auth::validPassword(password, true)) return false;
-  Statement s(db, "INSERT INTO users(name,password_hash) VALUES(?,?) ON CONFLICT(name) DO NOTHING;");
-  s.bind(1, user); s.bind(2, auth::hashPassword(password)); s.done();
-  return sqlite3_changes(db) == 1;
+  exec("BEGIN IMMEDIATE;");
+  try {
+    Statement s(db,"INSERT INTO users(name,password_hash) VALUES(?,?) ON CONFLICT(name) DO NOTHING;");
+    s.bind(1,user);s.bind(2,auth::hashPassword(password));s.done();
+    if(sqlite3_changes(db)!=1){exec("ROLLBACK;");return false;}
+    if(!email.empty()) {Statement e(db,"INSERT INTO account_email(user,address,required) VALUES(?,?,1);");e.bind(1,user);e.bind(2,email);e.done();}
+    exec("COMMIT;");return true;
+  } catch(...) {sqlite3_exec(db,"ROLLBACK;",nullptr,nullptr,nullptr);throw;}
 }
-bool Database::validateUser(const std::string& user, const std::string& password) {
+bool Database::validateUser(const std::string& user, const std::string& password,bool allowPending) {
   if (!auth::validUsername(user) || !auth::validPassword(password)) return false;
   Statement s(db, "SELECT password_hash FROM users WHERE name=? AND password_hash IS NOT NULL;");
   s.bind(1, user);
@@ -148,17 +166,92 @@ bool Database::validateUser(const std::string& user, const std::string& password
   std::string hash = found ? s.text(0) : dummyHash;
   // Also perform the expensive verification for missing users.
   bool matches = auth::verifyPassword(password, hash);
-  return found && matches;
+  return found && matches && (allowPending || !emailPendingRequired(user));
+}
+bool Database::emailVerified(const std::string& user) {
+  Statement s(db,"SELECT 1 FROM account_email WHERE user=? AND verified=1;");s.bind(1,user);return s.row();
+}
+bool Database::emailPendingRequired(const std::string& user) {
+  Statement s(db,"SELECT 1 FROM account_email WHERE user=? AND required=1 AND verified=0;");s.bind(1,user);return s.row();
+}
+bool Database::setEmailVerification(const std::string& user,const std::string& email,const std::string& digest) {
+  Statement s(db,"INSERT INTO account_email(user,address,verify_digest,verify_expires) "
+                 "VALUES(?,?,?,CAST(strftime('%s','now') AS INTEGER)+1800) "
+                 "ON CONFLICT(user) DO UPDATE SET address=excluded.address,verify_digest=excluded.verify_digest,verify_expires=excluded.verify_expires "
+                 "WHERE account_email.verified=0;");s.bind(1,user);s.bind(2,email);s.bind(3,digest);s.done();return sqlite3_changes(db)==1;
+}
+bool Database::verifyEmail(const std::string& digest) {
+  Statement s(db,"UPDATE account_email AS e SET verified=1,verify_digest=NULL,verify_expires=NULL "
+                 "WHERE verify_digest=? AND verified=0 AND verify_expires>CAST(strftime('%s','now') AS INTEGER) "
+                 "AND NOT EXISTS(SELECT 1 FROM account_email o WHERE o.address=e.address AND o.verified=1);");s.bind(1,digest);s.done();return sqlite3_changes(db)==1;
+}
+std::optional<std::string> Database::issueEmailReset(const std::string& user,const std::string& digest) {
+  Statement s(db,"SELECT address FROM account_email WHERE user=? AND verified=1;");s.bind(1,user);if(!s.row())return std::nullopt;auto address=s.text(0);
+  Statement u(db,"UPDATE account_email SET reset_digest=?,reset_expires=CAST(strftime('%s','now') AS INTEGER)+900 WHERE user=?;");u.bind(1,digest);u.bind(2,user);u.done();return address;
+}
+std::optional<std::string> Database::consumeEmailReset(const std::string& digest,const std::string& password) {
+  if(!auth::validPassword(password,true))return std::nullopt;
+  exec("BEGIN IMMEDIATE;");
+  try {
+    std::string user;
+    {Statement s(db,"SELECT user FROM account_email WHERE verified=1 AND reset_digest=? AND reset_expires>CAST(strftime('%s','now') AS INTEGER);");s.bind(1,digest);if(s.row())user=s.text(0);}
+    if(user.empty()||!updatePassword(user,password)){exec("ROLLBACK;");return std::nullopt;}
+    Statement u(db,"UPDATE account_email SET reset_digest=NULL,reset_expires=NULL WHERE user=?;");u.bind(1,user);u.done();exec("COMMIT;");return user;
+  }catch(...){sqlite3_exec(db,"ROLLBACK;",nullptr,nullptr,nullptr);throw;}
 }
 bool Database::userExists(const std::string& user) {
-  Statement s(db, "SELECT 1 FROM users WHERE name=? AND password_hash IS NOT NULL;");
+  Statement s(db, "SELECT 1 FROM users WHERE name=? AND password_hash IS NOT NULL AND NOT EXISTS(SELECT 1 FROM account_email WHERE user=users.name AND required=1 AND verified=0);");
   s.bind(1, user); return s.row();
+}
+Database::AccountSecurity Database::accountSecurity(const std::string& user) {
+  Statement s(db,"SELECT recovery_digest IS NOT NULL,coalesce(mfa_cipher,''),last_step FROM account_security WHERE user=?;");
+  s.bind(1,user); if(!s.row()) return {};
+  return {s.integer(0)!=0,s.text(1),s.integer(2)};
+}
+bool Database::anyMfa() {
+  Statement s(db,"SELECT 1 FROM account_security WHERE mfa_cipher IS NOT NULL LIMIT 1;"); return s.row();
+}
+bool Database::setRecovery(const std::string& user,const std::string& digest) {
+  if(!userExists(user) || !auth::validToken(digest)) return false;
+  Statement s(db,"INSERT INTO account_security(user,recovery_digest) VALUES(?,?) "
+                 "ON CONFLICT(user) DO UPDATE SET recovery_digest=excluded.recovery_digest;");
+  s.bind(1,user); s.bind(2,digest); s.done(); return sqlite3_changes(db)==1;
+}
+bool Database::resetWithRecovery(const std::string& user,const std::string& digest,const std::string& password) {
+  if(!auth::validUsername(user) || !auth::validToken(digest) || !auth::validPassword(password,true)) return false;
+  exec("BEGIN IMMEDIATE;");
+  try {
+    Statement consume(db,"UPDATE account_security SET recovery_digest=NULL,mfa_cipher=NULL,last_step=-1 "
+                         "WHERE user=? AND recovery_digest=?;");
+    consume.bind(1,user); consume.bind(2,digest); consume.done();
+    if(sqlite3_changes(db)!=1) {exec("ROLLBACK;");return false;}
+    if(!updatePassword(user,password)) {exec("ROLLBACK;");return false;}
+    exec("COMMIT;");return true;
+  } catch(...) {sqlite3_exec(db,"ROLLBACK;",nullptr,nullptr,nullptr);throw;}
+}
+bool Database::enableMfa(const std::string& user,const std::string& cipher,std::int64_t step) {
+  Statement s(db,"UPDATE account_security SET mfa_cipher=?,last_step=? WHERE user=? AND recovery_digest IS NOT NULL AND mfa_cipher IS NULL;");
+  s.bind(1,cipher);s.bindInt(2,step);s.bind(3,user);s.done();return sqlite3_changes(db)==1;
+}
+bool Database::consumeMfa(const std::string& user,std::int64_t step) {
+  Statement s(db,"UPDATE account_security SET last_step=? WHERE user=? AND mfa_cipher IS NOT NULL AND last_step<?;");
+  s.bindInt(1,step);s.bind(2,user);s.bindInt(3,step);s.done();return sqlite3_changes(db)==1;
+}
+bool Database::disableMfa(const std::string& user) {
+  Statement s(db,"UPDATE account_security SET mfa_cipher=NULL,last_step=-1 WHERE user=? AND mfa_cipher IS NOT NULL;");
+  s.bind(1,user);s.done();return sqlite3_changes(db)==1;
 }
 bool Database::updatePassword(const std::string& user, const std::string& password) {
   if (!auth::validPassword(password, true)) return false;
-  Statement s(db, "UPDATE users SET password_hash=? WHERE name=? AND password_hash IS NOT NULL;");
-  s.bind(1, auth::hashPassword(password)); s.bind(2, user); s.done();
-  return sqlite3_changes(db) == 1;
+  const bool ownsTransaction=sqlite3_get_autocommit(db)!=0;
+  if(ownsTransaction)exec("BEGIN IMMEDIATE;");
+  try {
+    Statement s(db,"UPDATE users SET password_hash=? WHERE name=? AND password_hash IS NOT NULL;");
+    s.bind(1,auth::hashPassword(password));s.bind(2,user);s.done();bool changed=sqlite3_changes(db)==1;
+    if(changed){Statement e(db,"UPDATE account_email SET reset_digest=NULL,reset_expires=NULL WHERE user=?;");e.bind(1,user);e.done();}
+    if(ownsTransaction)exec("COMMIT;");
+    return changed;
+  } catch(...) {if(ownsTransaction)sqlite3_exec(db,"ROLLBACK;",nullptr,nullptr,nullptr);throw;}
 }
 void Database::deleteAccount(const std::string& user) {
   exec("BEGIN IMMEDIATE;");
@@ -175,7 +268,7 @@ void Database::deleteAccount(const std::string& user) {
   } catch (...) { sqlite3_exec(db, "ROLLBACK;", nullptr, nullptr, nullptr); throw; }
 }
 std::vector<std::string> Database::getUsers() {
-  Statement s(db, "SELECT name FROM users WHERE password_hash IS NOT NULL ORDER BY name;");
+  Statement s(db, "SELECT name FROM users WHERE password_hash IS NOT NULL AND NOT EXISTS(SELECT 1 FROM account_email WHERE user=users.name AND required=1 AND verified=0) ORDER BY name;");
   std::vector<std::string> users;
   while (s.row()) users.push_back(s.text(0));
   return users;

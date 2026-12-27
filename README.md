@@ -10,7 +10,7 @@ Install a C++17 compiler, standalone Asio, SQLite development headers and
 libsodium development headers. On Debian/Ubuntu:
 
 ```sh
-sudo apt-get install g++ libasio-dev libsqlite3-dev libsodium-dev
+sudo apt-get install g++ libasio-dev libsqlite3-dev libsodium-dev libssl-dev libcurl4-openssl-dev
 bash build.sh
 FRONTEND_ORIGIN=http://localhost:3000 AUTH_INSECURE_LOCAL_DEV=1 PORT=18080 ./server
 ```
@@ -114,7 +114,7 @@ binds the backend to loopback only and is for development, never production.
 
 ```sh
 bash build.sh
-g++ -std=c++17 tests/auth_db_test.cpp src/utils/Database.cpp -o tests/auth_db_test -lsqlite3 -lsodium
+g++ -std=c++17 tests/auth_db_test.cpp src/utils/Database.cpp -o tests/auth_db_test -lsqlite3 -lsodium -lcrypto
 ./tests/auth_db_test
 python -m pip install websockets==16.0
 python tests/integration_test.py
@@ -172,3 +172,21 @@ allowlist is the public RFC 6455 handshake example in two vendored Crow files.
 Trivy blocks HIGH/CRITICAL vulnerabilities in the minimal multi-stage runtime
 image. GitHub
 security settings and historical exposure should be reviewed separately.
+
+
+## Account recovery, email verification and authenticator MFA
+
+Recovery codes are opt-in: authenticated users re-enter their password (and TOTP when enabled) to generate a 256-bit one-time code, displayed once. Only its SHA-256 digest is stored. A recovery reset consumes it in the same transaction as the password update, removes any enrolled authenticator, and revokes all sessions. Generate a new code and re-enroll after recovery; never share or commit codes.
+
+Optional authenticator MFA uses RFC 6238 SHA-1 six-digit 30-second TOTP with a +/- one-step window and persistent replay prevention. Seeds are encrypted with XChaCha20-Poly1305 using a 32-byte deployment key and user identity as authenticated associated data. Enrollment requires a saved recovery code and proof of a working authenticator. MFA is required for login and sensitive account changes. Email reset preserves MFA. Enrollment and disabling revoke all sessions. Keep the MFA key stable across deploys; missing keys with enrolled accounts fail startup.
+
+The Gmail API sender is optional and disabled unless all four Gmail environment settings are provided. When enabled, new signups must verify their email before logging in. Existing accounts can enroll a verified email from Account security. Verification links expire after 30 minutes, reset links after 15 minutes, and their digests are stored server-side. Email reset returns a generic response and uses a bounded in-memory delivery queue; mail failures are logged generically. Delivery is best-effort, users can resend. Tokens travel in frontend URL fragments and are submitted via same-origin-protected POST, not server URL query parameters. No actual Gmail credentials are included.
+
+### Dedicated Gmail setup (owner action)
+
+1. Create a separate Gmail account exclusively for NexTalk. Enable two-step verification. Do not provide your personal Gmail password.
+2. In Google Cloud Console, create a project, enable Gmail API, configure the OAuth consent screen for the dedicated account, and create OAuth client credentials. Authorize only `https://www.googleapis.com/auth/gmail.send` with offline access. Google may expire refresh tokens for external apps in Testing status after seven days; review publishing/verification requirements for the actual app. Do not grant inbox-reading scopes.
+3. Obtain the refresh token with the OAuth flow (e.g. Google OAuth Playground with your own OAuth client). Store `GMAIL_SENDER`, `GMAIL_CLIENT_ID`, `GMAIL_CLIENT_SECRET`, `GMAIL_REFRESH_TOKEN` as backend-only Render environment variables; enter secrets directly in the dashboard, never GitHub, frontend configuration, or chat. Set `AUTH_MFA_KEY` to a stable randomly generated 64-character lowercase hexadecimal string (32 bytes). A partial Gmail setup fails startup rather than silently omitting mail; configure all four values together.
+4. Redeploy and verify delivery with an owned test mailbox. Confirm a verification link works once, an expired/reset link fails, and password reset preserves an enrolled authenticator. Never use real credentials in CI. The integration tests cover recovery and MFA with synthetic data and the database tests cover email token consumption; real Gmail delivery needs the owner's OAuth setup.
+
+For a live public service, use durable SQLite storage or a managed database, a durable mail queue, gateway abuse controls, and centralized audit storage. Free Render local storage is ephemeral; a restart/redeploy can lose accounts, recovery data, and messages. Redis-backed sessions remain a scaling decision, not required for one worker.
