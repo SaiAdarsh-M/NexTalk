@@ -43,6 +43,9 @@ int main() {
   sqlite3_close(legacy);
   {
     Database db(path);
+    assert(db.healthy());
+    db.audit("login","denied");
+    db.audit("login","succeeded","legacy");
     assert(db.validateUser("legacy","old-secret"));
     assert(!db.validateUser("missing","") && !db.validateUser("empty",""));
     assert(!db.validateUser("placeholder","old-secret"));
@@ -77,6 +80,11 @@ int main() {
   assert(std::string(reinterpret_cast<const char*>(sqlite3_column_text(stmt,0))).rfind("$argon2id$",0)==0);
   sqlite3_finalize(stmt);
   assert(sqlite3_prepare_v2(legacy,"SELECT password FROM users;",-1,&stmt,nullptr)!=SQLITE_OK);
+  sqlite3_finalize(stmt);
+  assert(sqlite3_prepare_v2(legacy,"SELECT event,outcome,actor FROM security_audit ORDER BY id;",-1,&stmt,nullptr)==SQLITE_OK);
+  assert(sqlite3_step(stmt)==SQLITE_ROW && sqlite3_column_type(stmt,2)==SQLITE_NULL);
+  assert(sqlite3_step(stmt)==SQLITE_ROW && std::string(reinterpret_cast<const char*>(sqlite3_column_text(stmt,2)))=="legacy");
+  assert(sqlite3_step(stmt)==SQLITE_DONE);
   sqlite3_finalize(stmt);
   sqlite3_close(legacy);
   std::ifstream file(path,std::ios::binary);
