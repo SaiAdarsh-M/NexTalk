@@ -8,6 +8,8 @@
 class Database {
   sqlite3* db = nullptr;
   std::string dummyHash;
+  unsigned auditWrites = 0;
+  void pruneAudit();
   void exec(const char* sql);
   void migrate();
 public:
@@ -16,6 +18,11 @@ public:
   Database(const Database&) = delete;
   Database& operator=(const Database&) = delete;
 
+  // Security events only; callers pass stable labels and verified actors.
+  // Never pass a raw request body, credential, session token or private message.
+  void audit(const std::string& event, const std::string& outcome,
+             const std::string& verifiedActor = "");
+  bool healthy();
   bool registerUser(const std::string& user, const std::string& password);
   bool validateUser(const std::string& user, const std::string& password);
   bool userExists(const std::string& user);
