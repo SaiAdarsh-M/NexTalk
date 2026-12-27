@@ -1,0 +1,152 @@
+"""End-to-end tests against a temporary server and synthetic accounts only."""
+import http.client
+import json
+import os
+import socket
+import sqlite3
+import subprocess
+import tempfile
+import time
+from pathlib import Path
+from websockets.sync.client import connect
+from websockets.exceptions import InvalidStatus, ConnectionClosed
+
+ORIGIN = "http://localhost:3000"
+PASS = "A long example password 91"
+NEW = "A different long password 28"
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+
+def request(method, path, body=None, cookie=None, origin=ORIGIN):
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=10)
+    headers = {}
+    if origin is not None:
+        headers["Origin"] = origin
+    if body is not None:
+        headers["Content-Type"] = "application/json"
+        body = json.dumps(body)
+    if cookie:
+        headers["Cookie"] = cookie
+    conn.request(method, path, body, headers)
+    response = conn.getresponse()
+    status, heads, data = response.status, dict(response.getheaders()), response.read()
+    conn.close()
+    return status, heads, data
+
+def expect(code, method, path, body=None, cookie=None, origin=ORIGIN):
+    status, headers, data = request(method, path, body, cookie, origin)
+    assert status == code, (method, path, status, data[:200])
+    return headers, data
+
+def login(name, password=PASS, previous=None):
+    headers, data = expect(200, "POST", "/login", {"username": name, "password": password}, previous)
+    raw = headers["Set-Cookie"]
+    assert "HttpOnly" in raw and "SameSite=Lax" in raw and "Max-Age=43200" in raw
+    assert json.loads(data)["username"] == name
+    return raw.split(";", 1)[0]
+
+def ws(cookie=None, origin=ORIGIN):
+    return connect(f"ws://127.0.0.1:{port}/ws", origin=origin,
+                   additional_headers={"Cookie": cookie} if cookie else {},
+                   proxy=None, open_timeout=5, close_timeout=2)
+
+def until(conn, kind, predicate=lambda _: True):
+    for _ in range(12):
+        item = json.loads(conn.recv(timeout=5))
+        if item["type"] == kind and predicate(item):
+            return item
+    raise AssertionError(f"Missing event {kind}")
+
+def reject_ws(cookie=None, origin=ORIGIN):
+    try:
+        with ws(cookie, origin):
+            raise AssertionError("Unauthorized WebSocket accepted")
+    except InvalidStatus as exc:
+        assert exc.response.status_code in (401, 403)
+
+def send(conn, **data):
+    conn.send(json.dumps(data))
+
+with tempfile.TemporaryDirectory() as tmp:
+    db = str(Path(tmp) / "chat.db")
+    env = dict(os.environ, FRONTEND_ORIGIN=ORIGIN, AUTH_INSECURE_LOCAL_DEV="1",
+               AUTH_CROSS_SITE="0", DB_PATH=db, PORT=str(port))
+    process = subprocess.Popen([os.environ.get("NEXTALK_SERVER", "./server")], env=env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        for _ in range(80):
+            if process.poll() is not None:
+                raise RuntimeError(process.stderr.read().decode())
+            try:
+                expect(200, "GET", "/", origin=None)
+                break
+            except OSError:
+                time.sleep(.1)
+        else:
+            raise AssertionError("Server didn't start")
+        headers, _ = expect(204, "OPTIONS", "/login")
+        assert headers["Access-Control-Allow-Origin"] == ORIGIN
+        assert headers["Access-Control-Allow-Credentials"] == "true"
+        for route in ("/me","/users","/messages","/status?user=alice"):
+            expect(401, "GET", route)
+        for route in ("/send","/setActiveChat","/changePassword","/deleteAccount"):
+            expect(401, "POST", route, {})
+        reject_ws()
+        expect(403,"POST","/register",{"username":"alice","password":PASS},origin="https://untrusted.example")
+        expect(400,"POST","/register",{"username":"short","password":"weak"})
+        for name in ("alice","bob","carol"):
+            expect(201,"POST","/register",{"username":name,"password":PASS})
+        expect(409,"POST","/register",{"username":"alice","password":PASS})
+        expect(401,"POST","/login",{"username":"missing","password":PASS})
+        expect(401,"POST","/login",{"username":"alice","password":"wrong"})
+        alice=login("alice")
+        previous=alice
+        alice=login("alice",previous=previous)
+        expect(401,"GET","/me",cookie=previous)
+        bob=login("bob")
+        carol=login("carol")
+        expect(200,"GET","/me",cookie=alice)
+        expect(403,"POST","/logout",{},alice,origin="https://untrusted.example")
+        expect(403,"POST","/logout",{},alice,origin=None)
+        reject_ws(alice,"https://untrusted.example")
+        with ws(alice) as a, ws(bob) as b, ws(carol) as c:
+            until(a,"online_list"); until(b,"online_list"); until(c,"online_list")
+            send(a,type="message",sender="carol",receiver="bob",text="Authorized message")
+            received=until(b,"message")
+            assert received["sender"]=="alice" and received["receiver"]=="bob"
+            mid=received["id"]
+            _, raw=expect(200,"GET","/messages",cookie=carol)
+            assert json.loads(raw)==[]
+            _, raw=expect(200,"GET","/messages",cookie=bob)
+            assert json.loads(raw)[0]["id"]==mid
+            send(c,type="delete_for_everyone",user="alice",id=mid)
+            until(c,"error")
+            send(b,type="delete_for_everyone",user="alice",id=mid)
+            until(b,"error")
+            send(a,type="delete_for_everyone",id=mid)
+            until(b,"delete",lambda m:m["id"]==mid)
+            expect(403,"POST","/deleteAccount",{"username":"bob","password":"wrong"},alice)
+            expect(204,"POST","/changePassword",{"username":"bob","oldPassword":PASS,"newPassword":NEW},alice)
+            expect(401,"GET","/me",cookie=alice)
+            reject_ws(alice)
+            try:
+                while True: a.recv(timeout=5)
+            except ConnectionClosed:
+                pass
+            expect(200,"GET","/me",cookie=bob)
+            alice=login("alice",NEW)
+            expect(204,"POST","/logout",{},alice)
+            expect(401,"GET","/me",cookie=alice)
+            reject_ws(alice)
+        bob=login("bob")
+        expect(204,"POST","/deleteAccount",{"username":"carol","password":PASS},bob)
+        expect(401,"GET","/me",cookie=bob)
+        expect(200,"GET","/me",cookie=carol)
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT password_hash FROM users WHERE name='alice'").fetchone()[0].startswith("$argon2id$")
+            assert conn.execute("SELECT name FROM users WHERE name='bob'").fetchone() is None
+        print("HTTP + WebSocket authorization, CSRF, credential migration and session tests passed")
+    finally:
+        process.terminate()
+        process.wait(timeout=10)

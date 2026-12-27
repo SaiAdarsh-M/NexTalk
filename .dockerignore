@@ -1,0 +1,7 @@
+.git
+*.db
+*.db-*
+*.sqlite*
+.env*
+server
+app
