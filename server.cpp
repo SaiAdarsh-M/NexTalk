@@ -68,6 +68,7 @@ string cookieToken(const crow::request& req, const Config& cfg) {
 string sessionCookie(const Config& cfg, const string& token, bool clear = false) {
   return cfg.cookieName + "=" + token + "; Path=/; HttpOnly; SameSite=" +
          (cfg.crossSite ? "None" : "Lax") + (cfg.secure ? "; Secure" : "") +
+         (cfg.crossSite ? "; Partitioned" : "") +
          (clear ? "; Max-Age=0" : "; Max-Age=43200");
 }
 struct BadRequest : runtime_error { using runtime_error::runtime_error; };
@@ -95,14 +96,20 @@ crow::response userResponse(const string& user) {
 
 // CORS alone is not authentication or CSRF protection. Every POST and WebSocket
 // upgrade must also have the exact configured Origin, even from same-site hosts.
+void auditEvent(Database& db, const char* event, const char* outcome, const string& actor = "") noexcept {
+  try { db.audit(event,outcome,actor); }
+  catch (const exception&) { cerr << "Security audit write failed\n"; }
+}
 struct SecurityHeaders {
   const Config* cfg = nullptr;
+  Database* db = nullptr;
   struct context {};
   void before_handle(crow::request& req, crow::response& res, context&) {
     const auto& origin = req.get_header_value("Origin");
     if ((!origin.empty() && origin != cfg->origin) ||
         ((req.method == crow::HTTPMethod::Post || req.method == crow::HTTPMethod::Options) &&
          origin != cfg->origin)) {
+      auditEvent(*db,"origin_check","denied");
       res = error(403,"Origin not allowed"); res.end(); return;
     }
     if (req.method == crow::HTTPMethod::Options) {
@@ -222,6 +229,7 @@ int main() {
     ChatSockets sockets(sessions);
     crow::App<SecurityHeaders> app;
     app.get_middleware<SecurityHeaders>().cfg = &cfg;
+    app.get_middleware<SecurityHeaders>().db = &db;
     // Crow uses one IO worker at concurrency 2. Keep the state confined to it.
     app.concurrency(2);
     app.loglevel(crow::LogLevel::Warning);
@@ -237,7 +245,7 @@ int main() {
     auto protectedRoute = [&](auto handler) {
       return safe([&,handler](const crow::request& req) -> crow::response {
         auto session = sessionFor(req);
-        if (!session) return error(401,"Authentication required");
+        if (!session) { auditEvent(db,"protected_request","denied"); return error(401,"Authentication required"); }
         return handler(req,*session);
       });
     };
@@ -255,6 +263,12 @@ int main() {
     };
 
     CROW_ROUTE(app,"/")([] { return "NexTalk backend is running"; });
+    CROW_ROUTE(app,"/healthz")([&] {
+      try {
+        if (db.healthy()) return crow::response(200,"OK");
+      } catch (const exception&) {}
+      return crow::response(503,"Not ready");
+    });
     // Explicit preflight route: Crow's automatic OPTIONS may bypass middleware.
     CROW_ROUTE(app,"/<path>").methods(crow::HTTPMethod::Options)
       ([&](const crow::request& req, string) {
@@ -262,21 +276,22 @@ int main() {
       });
 
     CROW_ROUTE(app,"/register").methods(crow::HTTPMethod::Post)(safe([&](const crow::request& req) {
-      if (!limiter.allow("register:"+req.remote_ip_address,5)) return error(429,"Try again later");
+      if (!limiter.allow("register:"+req.remote_ip_address,5)) { auditEvent(db,"registration","rate_limited"); return error(429,"Try again later"); }
       auto body = parse(req.body);
       string user=field(body,"username",64), password=field(body,"password",1024);
       if (!auth::validNewUsername(user) || !auth::validPassword(password,true))
         return error(400,"Use a 1-64 character username (letters, digits, _, ., -) and a password of at least 12 characters");
-      if (!db.registerUser(user,password)) return error(409,"Username unavailable");
+      if (!db.registerUser(user,password)) { auditEvent(db,"registration","denied"); return error(409,"Username unavailable"); }
+      auditEvent(db,"registration","succeeded",user);
       crow::json::wvalue notice; notice["type"]="new_user"; notice["user"]=user; sockets.broadcast(notice);
       return crow::response(201,"Registered");
     }));
     CROW_ROUTE(app,"/login").methods(crow::HTTPMethod::Post)(safe([&](const crow::request& req) {
-      if (!limiter.allow("login:"+req.remote_ip_address,20)) return error(429,"Try again later");
+      if (!limiter.allow("login:"+req.remote_ip_address,20)) { auditEvent(db,"login","rate_limited"); return error(429,"Try again later"); }
       auto body = parse(req.body);
       string user=field(body,"username"), password=field(body,"password",1024);
-      if (!limiter.allow("login-user:"+user,8)) return error(429,"Try again later");
-      if (!db.validateUser(user,password)) return error(401,"Invalid credentials");
+      if (!limiter.allow("login-user:"+user,8)) { auditEvent(db,"login","rate_limited"); return error(429,"Try again later"); }
+      if (!db.validateUser(user,password)) { auditEvent(db,"login","denied"); return error(401,"Invalid credentials"); }
       // Rotate any previous session associated with this browser.
       auto previous = sessionFor(req);
       auto token = sessions.issue(user);
@@ -284,6 +299,7 @@ int main() {
       sockets.prune();
       auto res = userResponse(user);
       res.set_header("Set-Cookie",sessionCookie(cfg,token));
+      auditEvent(db,"login","succeeded",user);
       return res;
     }));
     CROW_ROUTE(app,"/me")(protectedRoute([&](const crow::request&, const auth::Session& s) {
@@ -291,7 +307,7 @@ int main() {
     }));
     CROW_ROUTE(app,"/logout").methods(crow::HTTPMethod::Post)(safe([&](const crow::request& req) {
       auto s = sessionFor(req);
-      if (s) sessions.revoke(s->key);
+      if (s) { sessions.revoke(s->key); auditEvent(db,"logout","succeeded",s->user); }
       sockets.prune();
       crow::response res(204); res.set_header("Set-Cookie",sessionCookie(cfg,"",true)); return res;
     }));
@@ -301,17 +317,19 @@ int main() {
         auto body=parse(req.body);
         string oldPass=field(body,"oldPassword",1024), newPass=field(body,"newPassword",1024);
         if (!auth::validPassword(newPass,true)) return error(400,"Use at least 12 characters");
-        if (!db.validateUser(s.user,oldPass)) return error(403,"Wrong current password");
+        if (!db.validateUser(s.user,oldPass)) { auditEvent(db,"password_change","denied",s.user); return error(403,"Wrong current password"); }
         if (!db.updatePassword(s.user,newPass)) return error(500,"Password update failed");
         sessions.revokeUser(s.user); sockets.prune();
+        auditEvent(db,"password_change","succeeded",s.user);
         crow::response res(204); res.set_header("Set-Cookie",sessionCookie(cfg,"",true)); return res;
       }));
     CROW_ROUTE(app,"/deleteAccount").methods(crow::HTTPMethod::Post)(protectedRoute(
       [&](const crow::request& req, const auth::Session& s) {
         if (!limiter.allow("delete:"+s.user,5)) return error(429,"Try again later");
         auto body=parse(req.body);
-        if (!db.validateUser(s.user,field(body,"password",1024))) return error(403,"Wrong current password");
+        if (!db.validateUser(s.user,field(body,"password",1024))) { auditEvent(db,"account_delete","denied",s.user); return error(403,"Wrong current password"); }
         db.deleteAccount(s.user); sessions.revokeUser(s.user); sockets.prune();
+        auditEvent(db,"account_delete","succeeded",s.user);
         crow::json::wvalue notice; notice["type"]="user_deleted"; notice["username"]=s.user; sockets.broadcast(notice);
         crow::response res(204); res.set_header("Set-Cookie",sessionCookie(cfg,"",true)); return res;
       }));
@@ -353,10 +371,10 @@ int main() {
     CROW_WEBSOCKET_ROUTE(app,"/ws").max_payload(16384)
       .onaccept([&](const crow::request& req, optional<crow::response>& rejection, void** userdata) {
         // Upgrade may bypass HTTP middleware: independently check origin and session.
-        if (req.get_header_value("Origin") != cfg.origin) { rejection=error(403,"Origin not allowed"); return; }
+        if (req.get_header_value("Origin") != cfg.origin) { auditEvent(db,"websocket_upgrade","denied"); rejection=error(403,"Origin not allowed"); return; }
         auto s=sessionFor(req);
-        if (!s) { rejection=error(401,"Authentication required"); return; }
-        if (!sockets.accepts(s->user)) { rejection=error(429,"Connection limit reached"); return; }
+        if (!s) { auditEvent(db,"websocket_upgrade","denied"); rejection=error(401,"Authentication required"); return; }
+        if (!sockets.accepts(s->user)) { auditEvent(db,"websocket_upgrade","rate_limited",s->user); rejection=error(429,"Connection limit reached"); return; }
         *userdata=new auth::Session(*s);
       })
       .onopen([&](Socket& socket) {
@@ -409,6 +427,7 @@ int main() {
             throw BadRequest("Unsupported event");
           }
         } catch (const exception&) {
+          auditEvent(db,"websocket_event","denied",*actor);
           crow::json::wvalue msg; msg["type"]="error"; msg["error"]="Request rejected";
           socket.send_text(msg.dump());
         }

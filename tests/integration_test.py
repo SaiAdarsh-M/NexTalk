@@ -85,6 +85,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 time.sleep(.1)
         else:
             raise AssertionError("Server didn't start")
+        expect(200, "GET", "/healthz", origin=None)
         headers, _ = expect(204, "OPTIONS", "/login")
         assert headers["Access-Control-Allow-Origin"] == ORIGIN
         assert headers["Access-Control-Allow-Credentials"] == "true"
@@ -147,6 +148,47 @@ with tempfile.TemporaryDirectory() as tmp:
             assert conn.execute("SELECT password_hash FROM users WHERE name='alice'").fetchone()[0].startswith("$argon2id$")
             assert conn.execute("SELECT name FROM users WHERE name='bob'").fetchone() is None
         print("HTTP + WebSocket authorization, CSRF, credential migration and session tests passed")
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
+
+# Exercise production cross-site cookie attributes (the TLS proxy is external).
+# HTTP is used only in this loopback synthetic integration test, and the test
+# sends the raw cookie manually to verify the server-side session behavior.
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+with tempfile.TemporaryDirectory() as tmp:
+    origin = "https://frontend.example"
+    env = dict(os.environ, FRONTEND_ORIGIN=origin, AUTH_INSECURE_LOCAL_DEV="0",
+               AUTH_CROSS_SITE="1", DB_PATH=str(Path(tmp) / "chat.db"), PORT=str(port))
+    process = subprocess.Popen([os.environ.get("NEXTALK_SERVER", "./server")], env=env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        for _ in range(80):
+            if process.poll() is not None:
+                raise RuntimeError(process.stderr.read().decode())
+            try:
+                expect(200, "GET", "/healthz", origin=None)
+                break
+            except OSError:
+                time.sleep(.1)
+        else:
+            raise AssertionError("Server didn't start")
+        expect(201, "POST", "/register", {"username": "cookie_test", "password": PASS}, origin=origin)
+        headers, _ = expect(200, "POST", "/login", {"username": "cookie_test", "password": PASS}, origin=origin)
+        raw = headers["Set-Cookie"]
+        assert raw.startswith("__Host-nextalk_session=")
+        for attr in ("HttpOnly", "SameSite=None", "Secure", "Partitioned", "Path=/", "Max-Age=43200"):
+            assert attr in raw, attr
+        cookie = raw.split(";", 1)[0]
+        expect(200, "GET", "/me", cookie=cookie, origin=origin)
+        with ws(cookie, origin) as sock:
+            until(sock, "online_list")
+        headers, _ = expect(204, "POST", "/logout", {}, cookie, origin)
+        assert "Partitioned" in headers["Set-Cookie"] and "Max-Age=0" in headers["Set-Cookie"]
+        expect(401, "GET", "/me", cookie=cookie, origin=origin)
+        print("Production cross-site cookie and revocation regression tests passed")
     finally:
         process.terminate()
         process.wait(timeout=10)
