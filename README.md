@@ -29,8 +29,10 @@ binds the backend to loopback only and is for development, never production.
 - `AUTH_INSECURE_LOCAL_DEV` must be absent/0. HTTPS must terminate at the trusted
   reverse proxy, which must not expose the plain HTTP service publicly.
 - For genuinely cross-site deployments, `AUTH_CROSS_SITE=1` enables
-  `SameSite=None; Secure`. Some browsers block third-party cookies even with
-  these attributes; prefer same-origin proxying. No localStorage token fallback.
+  `SameSite=None; Secure; Partitioned` (CHIPS). The cookie is isolated to the
+  top-level site on supporting browsers. Older browsers or more restrictive
+  privacy settings may still block it; prefer same-origin proxying where possible.
+  No localStorage token fallback.
 - `DB_PATH` defaults to `chat.db`; use an access-controlled persistent volume
   (`/data/chat.db` in the container). Mount that directory owned by the container's
   unprivileged user. `PORT` defaults to 18080.
@@ -120,3 +122,51 @@ python tests/integration_test.py
 
 Tests create temporary synthetic data; no live account data is used. CI builds
 and runs both the database/session tests and HTTP/WebSocket integration tests.
+
+## Render troubleshooting and release
+
+The production server intentionally refuses to start without an exact
+`FRONTEND_ORIGIN` (no trailing slash). Do not weaken the origin check or
+enable insecure development mode to get a deployment to pass.
+
+For the existing Docker web service in Render:
+
+1. Set `FRONTEND_ORIGIN` to the actual HTTPS frontend origin (its public
+   address), `AUTH_INSECURE_LOCAL_DEV=0`, and use Render's `PORT`.
+2. Set the health-check path to `/healthz`. It returns HTTP 200 only after
+   successful database initialization and a database read. A startup misconfiguration
+   will still fail closed.
+3. Configure `DB_PATH` on the persistent database volume, after verifying
+   permissions, the existing data location, and a secure backup. Render's
+   default local filesystem is ephemeral and a disk is not available on all
+   plans. **Do not change DB_PATH to an empty database simply to unblock deployment.**
+4. The frontend build needs `VITE_API_URL` (or legacy `REACT_APP_API_URL`)
+   when hosted separately. Configure `AUTH_CROSS_SITE=1` only where needed
+   for a cross-site HTTPS frontend/backend pair. Partitioned cookies support modern cross-site browsers, but older browsers
+   may still block third-party cookies. Prefer a same-site custom domain pair or a
+   same-origin reverse proxy. Do not set a wildcard CORS origin.
+5. Back up the database before redeployment, wait for readiness, and verify
+   sign-in, message delivery, logout and registration using synthetic accounts.
+   Leave old services running until a coordinated cutover where possible.
+
+## Security audit
+
+The server records registration, login success/failure, logout, denied
+protected requests, origin rejection, password changes, account deletion,
+and rejected WebSocket requests/events. The `security_audit` table contains
+an event ID, server UTC timestamp, bounded event/outcome labels, and the
+verified username when available. Unauthenticated usernames, passwords, raw
+tokens, request bodies and private message contents are not recorded.
+Retention is 30 days, pruned on startup and every 256 writes, with a cap of
+50,000 retained records (plus up to 255 between pruning passes).
+Audit write errors generate a generic operational warning; monitor for these.
+No public endpoint exposes logs. Use restricted database access for authorized
+operators. SQLite application writers are not tamper-proof auditors; a stronger
+deployment should ship security events to a restricted external log sink.
+
+The CI pipeline uses a temporary production-configured Docker container
+to verify the image can start at the configured port and serve readiness.
+Dependabot tracks Docker and GitHub Actions updates; the separate frontend
+also runs an npm audit. Gitleaks scans the current tracked tree with redacted findings; Trivy reports
+HIGH/CRITICAL container vulnerabilities as a baseline, pending triage. GitHub
+security settings and historical exposure should be reviewed separately.

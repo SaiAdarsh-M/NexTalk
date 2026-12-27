@@ -105,6 +105,33 @@ void Database::migrate() {
        "PRIMARY KEY(message_id,user), FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE);");
   exec("CREATE INDEX IF NOT EXISTS messages_sender ON messages(sender);");
   exec("CREATE INDEX IF NOT EXISTS messages_receiver ON messages(receiver);");
+  exec("CREATE TABLE IF NOT EXISTS security_audit (id INTEGER PRIMARY KEY AUTOINCREMENT,"
+       "event_id TEXT NOT NULL UNIQUE, occurred_at TEXT NOT NULL, event TEXT NOT NULL,"
+       "outcome TEXT NOT NULL, actor TEXT);");
+  exec("CREATE INDEX IF NOT EXISTS security_audit_time ON security_audit(occurred_at);");
+  pruneAudit();
+}
+void Database::pruneAudit() {
+  // Bound both retention and storage. Delete oldest records first and retain the
+  // latest 50,000 (up to 255 additional records between maintenance passes).
+  exec("DELETE FROM security_audit WHERE occurred_at < strftime('%Y-%m-%dT%H:%M:%fZ','now','-30 days');");
+  exec("DELETE FROM security_audit WHERE id <= coalesce((SELECT id FROM security_audit ORDER BY id DESC LIMIT 1 OFFSET 50000),0);");
+}
+void Database::audit(const std::string& event, const std::string& outcome, const std::string& verifiedActor) {
+  Statement s(db, "INSERT INTO security_audit(event_id,occurred_at,event,outcome,actor)"
+                  "VALUES(?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),?,?,?);");
+  s.bind(1, auth::randomHex());
+  s.bind(2, event);
+  s.bind(3, outcome);
+  if (verifiedActor.empty()) s.bindNull(4); else s.bind(4, verifiedActor);
+  s.done();
+  if (++auditWrites >= 256) { pruneAudit(); auditWrites=0; }
+}
+bool Database::healthy() {
+  Statement s(db, "SELECT 1 FROM users LIMIT 1;");
+  // The table can legitimately be empty; preparation and execution prove readability.
+  s.row();
+  return true;
 }
 
 bool Database::registerUser(const std::string& user, const std::string& password) {
