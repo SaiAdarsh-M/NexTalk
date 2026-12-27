@@ -1,5 +1,5 @@
 # Build with development headers, but do not ship them in the runtime image.
-FROM ubuntu:22.04 AS build
+FROM ubuntu:26.04 AS build
 RUN apt-get update && apt-get install -y --no-install-recommends \
     g++ libasio-dev libsqlite3-dev libsodium-dev libssl-dev libcurl4-openssl-dev \
     && rm -rf /var/lib/apt/lists/*
@@ -9,7 +9,7 @@ COPY server.cpp build.sh ./
 COPY src ./src
 RUN bash build.sh
 
-FROM ubuntu:22.04 AS runtime
+FROM ubuntu:26.04 AS runtime
 RUN apt-get update && apt-get upgrade -y && apt-get install -y --no-install-recommends \
     libstdc++6 libsqlite3-0 libsodium23 libssl3 libcurl4 ca-certificates \
     && rm -rf /var/lib/apt/lists/* \
