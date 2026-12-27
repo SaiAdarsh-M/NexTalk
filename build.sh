@@ -1,8 +1,5 @@
-#!/bin/bash
-
-echo "Installing dependencies..."
-apt-get update
-apt-get install -y libasio-dev
-
-echo "Building project..."
-g++ server.cpp src/utils/Database.cpp -o server -std=c++17 -lpthread -I./Crow/include
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")"
+g++ -std=c++17 -O2 -Wall -Wextra -I./Crow/include server.cpp src/utils/Database.cpp \
+  -o server -lsqlite3 -lsodium -lpthread

@@ -1,0 +1,13 @@
+# Runtime data and compiled executables must never be committed.
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+/server
+/app
+/tests/auth_db_test
+/.env
+/.env.*
+!.env.example

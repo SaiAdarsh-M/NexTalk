@@ -1,0 +1,17 @@
+name: Authentication regression tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  security:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: sudo apt-get update && sudo apt-get install -y libasio-dev libsqlite3-dev libsodium-dev
+      - run: bash build.sh
+      - run: g++ -std=c++17 -Wall -Wextra tests/auth_db_test.cpp src/utils/Database.cpp -o tests/auth_db_test -lsqlite3 -lsodium && ./tests/auth_db_test
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install websockets==16.0
+      - run: python tests/integration_test.py
