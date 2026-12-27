@@ -1,6 +1,8 @@
 #define CROW_ENFORCE_WS_SPEC
 #include "crow.h"
 #include "src/security/Auth.h"
+#include "src/security/Mfa.h"
+#include "src/security/Gmail.h"
 #include "src/utils/Database.h"
 
 #include <algorithm>
@@ -224,6 +226,13 @@ int main() {
     umask(0077);
     const auto cfg = config();
     Database db(env("DB_PATH","chat.db"));
+    auth::MfaCipher mfa(env("AUTH_MFA_KEY"));
+    auth::GmailSender gmail(env("GMAIL_SENDER"),env("GMAIL_CLIENT_ID"),env("GMAIL_CLIENT_SECRET"),env("GMAIL_REFRESH_TOKEN"));
+    if(gmail.available()&&!cfg.secure) throw runtime_error("Email delivery requires HTTPS configuration");
+    auth::MailQueue mail(gmail);
+    if(db.anyMfa() && !mfa.available()) throw runtime_error("AUTH_MFA_KEY required for enrolled accounts");
+    struct PendingMfa { string seed; string session; auth::Clock::time_point expires; };
+    unordered_map<string,PendingMfa> pendingMfa;
     auth::Sessions sessions;
     auth::RateLimiter limiter;
     ChatSockets sockets(sessions);
@@ -248,6 +257,26 @@ int main() {
         if (!session) { auditEvent(db,"protected_request","denied"); return error(401,"Authentication required"); }
         return handler(req,*session);
       });
+    };
+    auto optionalCode = [&](const crow::json::rvalue& body) {
+      return body.has("otp") ? field(body,"otp",6) : string{};
+    };
+    auto verifyMfa = [&](const string& user,const crow::json::rvalue& body) {
+      auto state=db.accountSecurity(user);
+      if(state.mfaCipher.empty()) return true;
+      auto seed=mfa.decrypt(state.mfaCipher,user);
+      auto step=auth::matchTotp(seed,optionalCode(body),state.lastStep);
+      sodium_memzero(seed.data(),seed.size());
+      return step && db.consumeMfa(user,*step);
+    };
+    auto revokeAccount = [&](const string& user) {
+      pendingMfa.erase(user); sessions.revokeUser(user); sockets.prune();
+    };
+    auto sendVerify = [&](const string& user,const string& email) {
+      auto token=auth::randomHex();
+      if(!db.setEmailVerification(user,email,auth::tokenDigest(token))) return false;
+      if(!mail.enqueue(email,cfg.origin+"/#verify-email="+token,true)) cerr<<"Account email queue unavailable\n";
+      return true;
     };
     auto sendMessage = [&](const string& actor, const string& receiver, const string& text) {
       string id = auth::randomHex();
@@ -281,8 +310,14 @@ int main() {
       string user=field(body,"username",64), password=field(body,"password",1024);
       if (!auth::validNewUsername(user) || !auth::validPassword(password,true))
         return error(400,"Use a 1-64 character username (letters, digits, _, ., -) and a password of at least 12 characters");
-      if (!db.registerUser(user,password)) { auditEvent(db,"registration","denied"); return error(409,"Username unavailable"); }
+      string email;
+      if(gmail.available()) {
+        email=auth::normalizeEmail(field(body,"email",254));
+        if(!auth::validEmail(email))return error(400,"Enter a valid email address");
+      }
+      if (!db.registerUser(user,password,email)) { auditEvent(db,"registration","denied"); return error(409,"Username unavailable"); }
       auditEvent(db,"registration","succeeded",user);
+      if(gmail.available()) {sendVerify(user,email);return crow::response(201,"Verification required");}
       crow::json::wvalue notice; notice["type"]="new_user"; notice["user"]=user; sockets.broadcast(notice);
       return crow::response(201,"Registered");
     }));
@@ -291,7 +326,9 @@ int main() {
       auto body = parse(req.body);
       string user=field(body,"username"), password=field(body,"password",1024);
       if (!limiter.allow("login-user:"+user,8)) { auditEvent(db,"login","rate_limited"); return error(429,"Try again later"); }
-      if (!db.validateUser(user,password)) { auditEvent(db,"login","denied"); return error(401,"Invalid credentials"); }
+      if (!db.validateUser(user,password,true)) { auditEvent(db,"login","denied"); return error(401,"Invalid credentials"); }
+      if(db.emailPendingRequired(user)) {auditEvent(db,"login","email_pending",user);return error(403,"Verify your email before signing in");}
+      if (!verifyMfa(user,body)) { auditEvent(db,"login_mfa","denied",user); return error(401,"Authenticator code required or invalid"); }
       // Rotate any previous session associated with this browser.
       auto previous = sessionFor(req);
       auto token = sessions.issue(user);
@@ -303,7 +340,11 @@ int main() {
       return res;
     }));
     CROW_ROUTE(app,"/me")(protectedRoute([&](const crow::request&, const auth::Session& s) {
-      return userResponse(s.user);
+      auto state=db.accountSecurity(s.user);
+      crow::json::wvalue body; body["username"]=s.user; body["recoveryConfigured"]=state.hasRecovery;
+      body["mfaEnabled"]=!state.mfaCipher.empty(); body["mfaAvailable"]=mfa.available();
+      body["emailAvailable"]=gmail.available();body["emailVerified"]=db.emailVerified(s.user);
+      return crow::response(200,body);
     }));
     CROW_ROUTE(app,"/logout").methods(crow::HTTPMethod::Post)(safe([&](const crow::request& req) {
       auto s = sessionFor(req);
@@ -311,15 +352,130 @@ int main() {
       sockets.prune();
       crow::response res(204); res.set_header("Set-Cookie",sessionCookie(cfg,"",true)); return res;
     }));
+    CROW_ROUTE(app,"/auth/config")([&] {crow::json::wvalue result;result["emailAvailable"]=gmail.available();return crow::response(200,result);});
+    CROW_ROUTE(app,"/email/resend").methods(crow::HTTPMethod::Post)(safe([&](const crow::request& req) {
+      if(!gmail.available())return error(503,"Email delivery unavailable");
+      if(!limiter.allow("email-resend-ip:"+req.remote_ip_address,5))return error(429,"Try again later");
+      auto body=parse(req.body);auto user=field(body,"username",128),password=field(body,"password",1024),email=auth::normalizeEmail(field(body,"email",254));
+      if(!auth::validEmail(email))return error(400,"Enter a valid email address");
+      if(!limiter.allow("email-resend-user:"+user,2))return error(429,"Try again later");
+      if(!db.validateUser(user,password,true) || !db.emailPendingRequired(user))return error(403,"Unable to resend verification");
+      sendVerify(user,email);return crow::response(202,"Verification requested");
+    }));
+    CROW_ROUTE(app,"/email/enroll").methods(crow::HTTPMethod::Post)(protectedRoute([&](const crow::request& req,const auth::Session& s) {
+      if(!gmail.available())return error(503,"Email delivery unavailable");
+      if(!limiter.allow("email-enroll:"+s.user,3) || !limiter.allow("email-enroll-ip:"+req.remote_ip_address,10))return error(429,"Try again later");
+      auto body=parse(req.body);auto email=auth::normalizeEmail(field(body,"email",254));
+      if(!auth::validEmail(email))return error(400,"Enter a valid email address");
+      if(!db.validateUser(s.user,field(body,"password",1024))||!verifyMfa(s.user,body))return error(403,"Wrong password or authenticator code");
+      if(!sendVerify(s.user,email))return error(409,"Email is already verified");
+      auditEvent(db,"email_enroll","requested",s.user);return crow::response(202,"Verification requested");
+    }));
+    CROW_ROUTE(app,"/email/verify").methods(crow::HTTPMethod::Post)(safe([&](const crow::request& req) {
+      if(!limiter.allow("email-verify:"+req.remote_ip_address,20))return error(429,"Try again later");
+      auto token=field(parse(req.body),"token",64);
+      if(!auth::validToken(token) || !db.verifyEmail(auth::tokenDigest(token)))return error(400,"Invalid, expired or already-used verification link");
+      auditEvent(db,"email_verify","succeeded");return crow::response(204);
+    }));
+    CROW_ROUTE(app,"/email/reset/request").methods(crow::HTTPMethod::Post)(safe([&](const crow::request& req) {
+      if(!gmail.available())return error(503,"Email delivery unavailable");
+      if(!limiter.allow("email-reset-ip:"+req.remote_ip_address,5))return error(429,"Try again later");
+      auto user=field(parse(req.body),"username",128);
+      if(!limiter.allow("email-reset-user:"+user,2))return error(429,"Try again later");
+      auto token=auth::randomHex();auto email=db.issueEmailReset(user,auth::tokenDigest(token));
+      if(email && !mail.enqueue(*email,cfg.origin+"/#reset-email="+token,false))cerr<<"Account email queue unavailable\n";
+      // Same response for unknown and unverified accounts; mail is sent asynchronously.
+      return crow::response(202,"If eligible, a reset link will be sent");
+    }));
+    CROW_ROUTE(app,"/email/reset/confirm").methods(crow::HTTPMethod::Post)(safe([&](const crow::request& req) {
+      if(!limiter.allow("email-reset-confirm:"+req.remote_ip_address,10))return error(429,"Try again later");
+      auto body=parse(req.body);auto token=field(body,"token",64),password=field(body,"newPassword",1024);
+      if(!auth::validPassword(password,true))return error(400,"Use at least 12 characters");
+      auto user=auth::validToken(token)?db.consumeEmailReset(auth::tokenDigest(token),password):nullopt;
+      if(!user)return error(400,"Invalid, expired or already-used reset link");
+      revokeAccount(*user);auditEvent(db,"email_reset","succeeded",*user);
+      crow::response res(204);res.set_header("Set-Cookie",sessionCookie(cfg,"",true));return res;
+    }));
+    CROW_ROUTE(app,"/recovery/generate").methods(crow::HTTPMethod::Post)(protectedRoute(
+      [&](const crow::request& req,const auth::Session& s) {
+        if(!limiter.allow("recovery-generate:"+s.user,5)) return error(429,"Try again later");
+        auto body=parse(req.body);
+        if(!db.validateUser(s.user,field(body,"password",1024)) || !verifyMfa(s.user,body)) {
+          auditEvent(db,"recovery_generate","denied",s.user);return error(403,"Wrong password or authenticator code");
+        }
+        auto code=auth::randomHex();
+        if(!db.setRecovery(s.user,auth::tokenDigest(code))) return error(500,"Recovery setup failed");
+        auditEvent(db,"recovery_generate","succeeded",s.user);
+        crow::json::wvalue result;result["recoveryCode"]=code;return crow::response(200,result);
+      }));
+    CROW_ROUTE(app,"/recovery/reset").methods(crow::HTTPMethod::Post)(safe([&](const crow::request& req) {
+      if(!limiter.allow("recovery-reset-ip:"+req.remote_ip_address,10)) return error(429,"Try again later");
+      auto body=parse(req.body);auto user=field(body,"username",128);
+      auto code=field(body,"recoveryCode",64), password=field(body,"newPassword",1024);
+      if(!limiter.allow("recovery-reset-user:"+user,5)) return error(429,"Try again later");
+      if(!auth::validPassword(password,true)) return error(400,"Use at least 12 characters");
+      if(!auth::validToken(code) || !db.resetWithRecovery(user,auth::tokenDigest(code),password)) {
+        auditEvent(db,"recovery_reset","denied");return error(401,"Invalid recovery credentials");
+      }
+      revokeAccount(user);auditEvent(db,"recovery_reset","succeeded",user);
+      crow::response res(204);res.set_header("Set-Cookie",sessionCookie(cfg,"",true));return res;
+    }));
+    CROW_ROUTE(app,"/mfa/start").methods(crow::HTTPMethod::Post)(protectedRoute(
+      [&](const crow::request& req,const auth::Session& s) {
+        if(!mfa.available()) return error(503,"Authenticator setup unavailable");
+        if(!limiter.allow("mfa-start:"+s.user,5)) return error(429,"Try again later");
+        auto body=parse(req.body);
+        if(!db.validateUser(s.user,field(body,"password",1024))) return error(403,"Wrong current password");
+        auto state=db.accountSecurity(s.user);
+        if(!state.mfaCipher.empty()) return error(409,"Authenticator already enabled");
+        if(!state.hasRecovery) return error(409,"Generate and save a recovery code first");
+        auto now=auth::Clock::now();
+        for(auto it=pendingMfa.begin();it!=pendingMfa.end();) {
+          if(it->second.expires<=now) it=pendingMfa.erase(it);else ++it;
+        }
+        if(pendingMfa.size()>=1000 && !pendingMfa.count(s.user)) return error(503,"Try again later");
+        auto seed=auth::newMfaSeed();
+        pendingMfa[s.user]={mfa.encrypt(seed,s.user),s.key,now+chrono::minutes(10)};
+        crow::json::wvalue result;result["secret"]=auth::base32(seed);
+        sodium_memzero(seed.data(),seed.size());
+        auditEvent(db,"mfa_start","succeeded",s.user);return crow::response(200,result);
+      }));
+    CROW_ROUTE(app,"/mfa/enable").methods(crow::HTTPMethod::Post)(protectedRoute(
+      [&](const crow::request& req,const auth::Session& s) {
+        if(!mfa.available()) return error(503,"Authenticator setup unavailable");
+        if(!limiter.allow("mfa-enable:"+s.user,5)) return error(429,"Try again later");
+        auto body=parse(req.body);
+        if(!db.validateUser(s.user,field(body,"password",1024))) return error(403,"Wrong current password");
+        auto it=pendingMfa.find(s.user);
+        if(it==pendingMfa.end() || it->second.session!=s.key || it->second.expires<=auth::Clock::now()) return error(409,"Restart authenticator setup");
+        auto seed=mfa.decrypt(it->second.seed,s.user);
+        auto step=auth::matchTotp(seed,field(body,"otp",6),-1);
+        sodium_memzero(seed.data(),seed.size());
+        if(!step) {auditEvent(db,"mfa_enable","denied",s.user);return error(403,"Invalid authenticator code");}
+        if(!db.enableMfa(s.user,it->second.seed,*step)) return error(409,"Authenticator setup changed");
+        revokeAccount(s.user);auditEvent(db,"mfa_enable","succeeded",s.user);
+        crow::response res(204);res.set_header("Set-Cookie",sessionCookie(cfg,"",true));return res;
+      }));
+    CROW_ROUTE(app,"/mfa/disable").methods(crow::HTTPMethod::Post)(protectedRoute(
+      [&](const crow::request& req,const auth::Session& s) {
+        if(!limiter.allow("mfa-disable:"+s.user,5)) return error(429,"Try again later");
+        auto body=parse(req.body);
+        if(!db.validateUser(s.user,field(body,"password",1024)) || !verifyMfa(s.user,body)) {
+          auditEvent(db,"mfa_disable","denied",s.user);return error(403,"Wrong password or authenticator code");
+        }
+        if(!db.disableMfa(s.user)) return error(409,"Authenticator not enabled");
+        revokeAccount(s.user);auditEvent(db,"mfa_disable","succeeded",s.user);
+        crow::response res(204);res.set_header("Set-Cookie",sessionCookie(cfg,"",true));return res;
+      }));
     CROW_ROUTE(app,"/changePassword").methods(crow::HTTPMethod::Post)(protectedRoute(
       [&](const crow::request& req, const auth::Session& s) {
         if (!limiter.allow("password:"+s.user,5)) return error(429,"Try again later");
         auto body=parse(req.body);
         string oldPass=field(body,"oldPassword",1024), newPass=field(body,"newPassword",1024);
         if (!auth::validPassword(newPass,true)) return error(400,"Use at least 12 characters");
-        if (!db.validateUser(s.user,oldPass)) { auditEvent(db,"password_change","denied",s.user); return error(403,"Wrong current password"); }
+        if (!db.validateUser(s.user,oldPass) || !verifyMfa(s.user,body)) { auditEvent(db,"password_change","denied",s.user); return error(403,"Wrong password or authenticator code"); }
         if (!db.updatePassword(s.user,newPass)) return error(500,"Password update failed");
-        sessions.revokeUser(s.user); sockets.prune();
+        revokeAccount(s.user);
         auditEvent(db,"password_change","succeeded",s.user);
         crow::response res(204); res.set_header("Set-Cookie",sessionCookie(cfg,"",true)); return res;
       }));
@@ -327,8 +483,8 @@ int main() {
       [&](const crow::request& req, const auth::Session& s) {
         if (!limiter.allow("delete:"+s.user,5)) return error(429,"Try again later");
         auto body=parse(req.body);
-        if (!db.validateUser(s.user,field(body,"password",1024))) { auditEvent(db,"account_delete","denied",s.user); return error(403,"Wrong current password"); }
-        db.deleteAccount(s.user); sessions.revokeUser(s.user); sockets.prune();
+        if (!db.validateUser(s.user,field(body,"password",1024)) || !verifyMfa(s.user,body)) { auditEvent(db,"account_delete","denied",s.user); return error(403,"Wrong password or authenticator code"); }
+        db.deleteAccount(s.user); revokeAccount(s.user);
         auditEvent(db,"account_delete","succeeded",s.user);
         crow::json::wvalue notice; notice["type"]="user_deleted"; notice["username"]=s.user; sockets.broadcast(notice);
         crow::response res(204); res.set_header("Set-Cookie",sessionCookie(cfg,"",true)); return res;

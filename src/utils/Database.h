@@ -4,6 +4,7 @@
 #include <string>
 #include <vector>
 #include <optional>
+#include <cstdint>
 
 class Database {
   sqlite3* db = nullptr;
@@ -23,9 +24,23 @@ public:
   void audit(const std::string& event, const std::string& outcome,
              const std::string& verifiedActor = "");
   bool healthy();
-  bool registerUser(const std::string& user, const std::string& password);
-  bool validateUser(const std::string& user, const std::string& password);
+  bool registerUser(const std::string& user, const std::string& password, const std::string& email = "");
+  bool validateUser(const std::string& user, const std::string& password, bool allowPending = false);
+  bool emailVerified(const std::string& user);
+  bool emailPendingRequired(const std::string& user);
+  bool setEmailVerification(const std::string& user,const std::string& email,const std::string& digest);
+  bool verifyEmail(const std::string& digest);
+  std::optional<std::string> issueEmailReset(const std::string& user,const std::string& digest);
+  std::optional<std::string> consumeEmailReset(const std::string& digest,const std::string& password);
   bool userExists(const std::string& user);
+  struct AccountSecurity { bool hasRecovery=false; std::string mfaCipher; std::int64_t lastStep=-1; };
+  AccountSecurity accountSecurity(const std::string& user);
+  bool anyMfa();
+  bool setRecovery(const std::string& user, const std::string& digest);
+  bool resetWithRecovery(const std::string& user, const std::string& digest, const std::string& password);
+  bool enableMfa(const std::string& user, const std::string& cipher, std::int64_t step);
+  bool consumeMfa(const std::string& user, std::int64_t step);
+  bool disableMfa(const std::string& user);
   bool updatePassword(const std::string& user, const std::string& password);
   void deleteAccount(const std::string& user);
   std::vector<std::string> getUsers();
