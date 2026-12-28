@@ -43,6 +43,9 @@ int main() {
   auth::RateLimiter limiter;
   assert(limiter.allow("test",2,now)); assert(limiter.allow("test",2,now));
   assert(!limiter.allow("test",2,now)); assert(limiter.allow("test",2,now+std::chrono::minutes(1)));
+  assert(limiter.allow("hour",1,now,std::chrono::hours(1)));
+  assert(!limiter.allow("hour",1,now+std::chrono::minutes(1),std::chrono::hours(1)));
+  assert(limiter.allow("hour",1,now+std::chrono::hours(1),std::chrono::hours(1)));
 
   char path[]="/tmp/nextalk-db-test-XXXXXX";
   int fd=mkstemp(path); assert(fd>=0); close(fd);
@@ -61,6 +64,9 @@ int main() {
     assert(db.registerUser("pending",a,"pending@example.invalid"));
     assert(!db.validateUser("pending",a) && db.validateUser("pending",a,true));
     assert(!db.userExists("pending"));
+    assert(db.recoveryEmailState("pending","pending@example.invalid")==Database::RecoveryEmailState::Unverified);
+    assert(db.recoveryEmailState("pending","other@example.invalid")==Database::RecoveryEmailState::NoMatch);
+    assert(!db.issueEmailReset("pending","pending@example.invalid",auth::tokenDigest(auth::randomHex())));
     auto verify=auth::tokenDigest(auth::randomHex());
     assert(db.setEmailVerification("pending","pending@example.invalid",verify));
     assert(!db.verifyEmail(auth::randomHex()) && db.verifyEmail(verify) && !db.verifyEmail(verify));
@@ -68,7 +74,10 @@ int main() {
     auto recovery=auth::tokenDigest(auth::randomHex());assert(db.setRecovery("pending",recovery));
     assert(db.enableMfa("pending",cipher.encrypt(rfcSeed,"pending"),1));
     assert(!db.consumeMfa("pending",1) && db.consumeMfa("pending",2));
-    auto reset=auth::tokenDigest(auth::randomHex());assert(db.issueEmailReset("pending",reset)=="pending@example.invalid");
+    auto reset=auth::tokenDigest(auth::randomHex());
+    assert(db.recoveryEmailState("pending","pending@example.invalid")==Database::RecoveryEmailState::Verified);
+    assert(!db.issueEmailReset("pending","wrong@example.invalid",reset));
+    assert(db.issueEmailReset("pending","pending@example.invalid",reset));
     assert(!db.consumeEmailReset(reset,"12345"));
     assert(db.consumeEmailReset(reset,"demo42")=="pending" && !db.consumeEmailReset(reset,a));
     assert(db.validateUser("pending","demo42") && !db.accountSecurity("pending").mfaCipher.empty());

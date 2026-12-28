@@ -10,6 +10,7 @@
 #include <deque>
 #include <thread>
 #include <iostream>
+#include <functional>
 
 namespace auth {
 inline bool validEmail(const std::string& email) {
@@ -18,6 +19,21 @@ inline bool validEmail(const std::string& email) {
   auto dot=email.find('.',at+1); return dot!=std::string::npos && dot>at+1 && dot+1<email.size() && email.find("..") == std::string::npos;
 }
 inline std::string normalizeEmail(std::string email){ for(auto& c:email)c=static_cast<char>(std::tolower(static_cast<unsigned char>(c)));return email; }
+// Group Gmail dotted and plus aliases for abuse limits only, without changing
+// registered-address matching or the actual destination.
+inline std::string recoveryRateAddress(const std::string& email) {
+  auto at=email.find('@');
+  if(at==std::string::npos)return email;
+  auto domain=email.substr(at+1);
+  if(domain!="gmail.com" && domain!="googlemail.com")return email;
+  auto local=email.substr(0,at);
+  local=local.substr(0,local.find('+'));
+  std::string canonical;
+  for(char c:local)if(c!='.')canonical+=c;
+  return canonical+"@gmail.com";
+}
+enum class MailKind { Verify, Reset, Unverified, NoMatch };
+enum class MailResult { Sent, Failed, Unknown };
 class GmailSender {
   std::string sender,id,secret,refresh,access;
   Clock::time_point expiry{};
@@ -70,47 +86,100 @@ public:
   ~GmailSender(){if(enabled)curl_global_cleanup();}
   GmailSender(const GmailSender&)=delete;
   bool available()const{return enabled;}
-  bool send(const std::string& to,const std::string& link,bool verify) noexcept {
+  MailResult send(const std::string& to,const std::string& link,MailKind kind) noexcept {
     try {
-      if(!enabled || !validEmail(to) || !refreshAccess())return false;
-      auto raw="From: NexTalk <"+sender+">\r\nTo: "+to+"\r\nSubject: "+(verify?"Verify your NexTalk email":"Reset your NexTalk password")+
-        "\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\nOpen the following NexTalk link to "+(verify?"verify your email":"reset your password")+":\r\n"+link+"\r\n\r\nThis link expires shortly and can be used once. If you did not request this, ignore this email.\r\n";
+      if(!enabled || !validEmail(to) || !refreshAccess())return MailResult::Failed;
+      std::string subject, message;
+      switch(kind) {
+        case MailKind::Verify:
+          subject="Verify your NexTalk email";
+          message="Open the following NexTalk link to verify your email:\r\n"+link;
+          break;
+        case MailKind::Reset:
+          subject="Reset your NexTalk password";
+          message="Open the following NexTalk link to reset your password:\r\n"+link;
+          break;
+        case MailKind::Unverified:
+          subject="NexTalk account recovery";
+          message="The email on this account has not been verified. Password reset by email is unavailable until it is verified. If you know your password, use Resend verification on NexTalk. Otherwise use your saved recovery code.";
+          break;
+        case MailKind::NoMatch:
+          subject="NexTalk account recovery";
+          message="We could not match the username and email address supplied for recovery. Check your registration details. If you have no registered email, use your saved recovery code.";
+          break;
+      }
+      if(kind==MailKind::Verify || kind==MailKind::Reset)
+        message+="\r\n\r\nThis link expires shortly and can be used once.";
+      auto raw="From: NexTalk <"+sender+">\r\nTo: "+to+"\r\nSubject: "+subject+
+        "\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n"+message+"\r\n\r\nIf you did not request this, ignore this email.\r\n";
       auto variant=sodium_base64_VARIANT_URLSAFE_NO_PADDING;std::string encoded(sodium_base64_encoded_len(raw.size(),variant),'\0');
       sodium_bin2base64(encoded.data(),encoded.size(),reinterpret_cast<const unsigned char*>(raw.data()),raw.size(),variant);encoded.resize(std::strlen(encoded.c_str()));
       crow::json::wvalue json;json["raw"]=encoded;
       auto [status,response]=post("https://gmail.googleapis.com/gmail/v1/users/me/messages/send",json.dump(),"application/json",access);
-      if(status==401){access.clear();expiry={};}return status>=200 && status<300;
-    } catch(...) {return false;}
+      if(status==401){access.clear();expiry={};}
+      if(status==0)return MailResult::Unknown; // request may have reached Gmail before timeout
+      return status>=200 && status<300?MailResult::Sent:MailResult::Failed;
+    } catch(...) {return MailResult::Unknown;}
   }
 };
 // The web worker never waits on Gmail network I/O. Queue only bounded, already
 // validated mail jobs; no database connection or session state enters this thread.
 class MailQueue {
-  GmailSender& sender;
-  struct Job {std::string email,link;bool verify;};
+  using Send = std::function<MailResult(const std::string&,const std::string&,MailKind)>;
+  bool enabled;
+  Send send;
+  struct Job {std::string email,link,receiptDigest;MailKind kind;};
+  struct Receipt {std::string status; Clock::time_point expires;};
   std::deque<Job> jobs;
+  std::unordered_map<std::string,Receipt> receipts;
   std::mutex mutex;
   std::condition_variable changed;
   std::thread worker;
   bool stopping=false;
+  void prune() {
+    auto now=Clock::now();
+    for(auto it=receipts.begin();it!=receipts.end();) {
+      if(it->second.expires<=now)it=receipts.erase(it);else ++it;
+    }
+  }
 public:
-  explicit MailQueue(GmailSender& s):sender(s) {
-    if(!sender.available())return;
+  explicit MailQueue(GmailSender& s):MailQueue(s.available(),[&s](const auto& email,const auto& link,MailKind kind){return s.send(email,link,kind);}) {}
+  // Dependency injection also permits delivery-status regression tests with no Gmail credentials.
+  MailQueue(bool available, Send transport):enabled(available),send(std::move(transport)) {
+    if(!enabled)return;
     worker=std::thread([this]{
       for(;;){
         Job job;
         {std::unique_lock<std::mutex> lock(mutex);changed.wait(lock,[&]{return stopping||!jobs.empty();});
          if(stopping)return;
          job=std::move(jobs.front());jobs.pop_front();}
-        if(!sender.send(job.email,job.link,job.verify))std::cerr<<"Account email delivery failed\n";
+        MailResult result=MailResult::Unknown;
+        try {result=send(job.email,job.link,job.kind);}catch(...){}
+        if(result==MailResult::Failed)std::cerr<<"Account email delivery failed\n";
+        if(result==MailResult::Unknown)std::cerr<<"Account email delivery unconfirmed\n";
+        {std::lock_guard<std::mutex> lock(mutex);
+         auto it=receipts.find(job.receiptDigest);
+         if(it!=receipts.end())it->second.status=result==MailResult::Sent?"sent":result==MailResult::Failed?"failed":"unknown";}
       }
     });
   }
   ~MailQueue(){ {std::lock_guard<std::mutex> lock(mutex);stopping=true;}changed.notify_all();if(worker.joinable())worker.join(); }
-  bool enqueue(std::string email,std::string link,bool verify) {
+  // Opaque receipt only exposes queue status, not identity, address, or auth token.
+  std::optional<std::string> enqueue(std::string email,std::string link,MailKind kind) {
     std::lock_guard<std::mutex> lock(mutex);
-    if(!sender.available()||jobs.size()>=32)return false;
-    jobs.push_back({std::move(email),std::move(link),verify});changed.notify_one();return true;
+    prune();
+    if(!enabled||jobs.size()>=32||receipts.size()>=1024)return std::nullopt;
+    auto receipt=randomHex(),digest=tokenDigest(receipt);
+    if(!receipts.emplace(digest,Receipt{"queued",Clock::now()+std::chrono::minutes(10)}).second)return std::nullopt;
+    jobs.push_back({std::move(email),std::move(link),digest,kind});
+    changed.notify_one();return receipt;
+  }
+  std::optional<std::string> status(const std::string& receipt) {
+    if(!validToken(receipt))return std::nullopt;
+    std::lock_guard<std::mutex> lock(mutex);
+    prune();
+    auto it=receipts.find(tokenDigest(receipt));
+    return it==receipts.end()?std::nullopt:std::optional<std::string>(it->second.status);
   }
 };
 } // namespace auth
