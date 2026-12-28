@@ -10,7 +10,7 @@ jobs:
       - run: sudo apt-get update && sudo apt-get install -y libasio-dev libsqlite3-dev libsodium-dev libssl-dev libcurl4-openssl-dev
       - run: bash build.sh
       - run: g++ -std=c++17 -Wall -Wextra tests/auth_db_test.cpp src/utils/Database.cpp -o tests/auth_db_test -lsqlite3 -lsodium -lcrypto && ./tests/auth_db_test
-      - run: g++ -std=c++17 -Wall -Wextra -I./Crow/include tests/mail_queue_test.cpp -o /tmp/mail_queue_test -lsodium -lcurl -lpthread && /tmp/mail_queue_test
+      - run: g++ -std=c++17 -Wall -Wextra -I./Crow/include tests/mail_queue_test.cpp src/utils/Database.cpp -o /tmp/mail_queue_test -lsqlite3 -lsodium -lcrypto -lcurl -lpthread && /tmp/mail_queue_test
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'

@@ -64,8 +64,9 @@ int main() {
     assert(db.registerUser("pending",a,"pending@example.invalid"));
     assert(!db.validateUser("pending",a) && db.validateUser("pending",a,true));
     assert(!db.userExists("pending"));
-    assert(db.recoveryEmailState("pending","pending@example.invalid")==Database::RecoveryEmailState::Unverified);
-    assert(db.recoveryEmailState("pending","other@example.invalid")==Database::RecoveryEmailState::NoMatch);
+    auto pending=db.recoveryEmail("pending");
+    assert(pending && pending->address=="pending@example.invalid" && !pending->verified);
+    assert(!db.recoveryEmail("missing") && !db.recoveryEmail("legacy"));
     assert(!db.issueEmailReset("pending","pending@example.invalid",auth::tokenDigest(auth::randomHex())));
     auto verify=auth::tokenDigest(auth::randomHex());
     assert(db.setEmailVerification("pending","pending@example.invalid",verify));
@@ -75,7 +76,8 @@ int main() {
     assert(db.enableMfa("pending",cipher.encrypt(rfcSeed,"pending"),1));
     assert(!db.consumeMfa("pending",1) && db.consumeMfa("pending",2));
     auto reset=auth::tokenDigest(auth::randomHex());
-    assert(db.recoveryEmailState("pending","pending@example.invalid")==Database::RecoveryEmailState::Verified);
+    auto verified=db.recoveryEmail("pending");
+    assert(verified && verified->address=="pending@example.invalid" && verified->verified);
     assert(!db.issueEmailReset("pending","wrong@example.invalid",reset));
     assert(db.issueEmailReset("pending","pending@example.invalid",reset));
     assert(!db.consumeEmailReset(reset,"12345"));
