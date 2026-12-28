@@ -185,11 +185,11 @@ bool Database::verifyEmail(const std::string& digest) {
                  "WHERE verify_digest=? AND verified=0 AND verify_expires>CAST(strftime('%s','now') AS INTEGER) "
                  "AND NOT EXISTS(SELECT 1 FROM account_email o WHERE o.address=e.address AND o.verified=1);");s.bind(1,digest);s.done();return sqlite3_changes(db)==1;
 }
-Database::RecoveryEmailState Database::recoveryEmailState(const std::string& user,const std::string& email) {
-  Statement s(db,"SELECT verified FROM account_email WHERE user=? AND address=?;");
-  s.bind(1,user);s.bind(2,email);
-  if(!s.row())return RecoveryEmailState::NoMatch;
-  return s.integer(0)==1?RecoveryEmailState::Verified:RecoveryEmailState::Unverified;
+std::optional<Database::RecoveryEmail> Database::recoveryEmail(const std::string& user) {
+  Statement s(db,"SELECT e.address,e.verified FROM account_email e JOIN users u ON u.name=e.user WHERE e.user=? AND u.password_hash IS NOT NULL;");
+  s.bind(1,user);
+  if(!s.row())return std::nullopt;
+  return RecoveryEmail{s.text(0),s.integer(1)==1};
 }
 bool Database::issueEmailReset(const std::string& user,const std::string& email,const std::string& digest) {
   Statement u(db,"UPDATE account_email SET reset_digest=?,reset_expires=CAST(strftime('%s','now') AS INTEGER)+900 WHERE user=? AND address=? AND verified=1;");

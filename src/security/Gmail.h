@@ -32,7 +32,13 @@ inline std::string recoveryRateAddress(const std::string& email) {
   for(char c:local)if(c!='.')canonical+=c;
   return canonical+"@gmail.com";
 }
-enum class MailKind { Verify, Reset, Unverified, NoMatch };
+// Hide the domain and length; never expose a short local part in full.
+inline std::string maskedRecoveryEmail(const std::string& email) {
+  if(!validEmail(email))return {};
+  auto at=email.find('@');
+  return "****"+(at>2?email.substr(at-2,2):std::string{})+"@****";
+}
+enum class MailKind { Verify, Reset };
 enum class MailResult { Sent, Failed, Unknown };
 class GmailSender {
   std::string sender,id,secret,refresh,access;
@@ -99,17 +105,8 @@ public:
           subject="Reset your NexTalk password";
           message="Open the following NexTalk link to reset your password:\r\n"+link;
           break;
-        case MailKind::Unverified:
-          subject="NexTalk account recovery";
-          message="The email on this account has not been verified. Password reset by email is unavailable until it is verified. If you know your password, use Resend verification on NexTalk. Otherwise use your saved recovery code.";
-          break;
-        case MailKind::NoMatch:
-          subject="NexTalk account recovery";
-          message="We could not match the username and email address supplied for recovery. Check your registration details. If you have no registered email, use your saved recovery code.";
-          break;
       }
-      if(kind==MailKind::Verify || kind==MailKind::Reset)
-        message+="\r\n\r\nThis link expires shortly and can be used once.";
+      message+="\r\n\r\nThis link expires shortly and can be used once.";
       auto raw="From: NexTalk <"+sender+">\r\nTo: "+to+"\r\nSubject: "+subject+
         "\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=UTF-8\r\n\r\n"+message+"\r\n\r\nIf you did not request this, ignore this email.\r\n";
       auto variant=sodium_base64_VARIANT_URLSAFE_NO_PADDING;std::string encoded(sodium_base64_encoded_len(raw.size(),variant),'\0');

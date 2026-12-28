@@ -30,8 +30,9 @@ public:
   bool emailPendingRequired(const std::string& user);
   bool setEmailVerification(const std::string& user,const std::string& email,const std::string& digest);
   bool verifyEmail(const std::string& digest);
-  enum class RecoveryEmailState { NoMatch, Unverified, Verified };
-  RecoveryEmailState recoveryEmailState(const std::string& user,const std::string& email);
+  struct RecoveryEmail { std::string address; bool verified; };
+  // Internal server use only; never serialize the stored address in a public response.
+  std::optional<RecoveryEmail> recoveryEmail(const std::string& user);
   bool issueEmailReset(const std::string& user,const std::string& email,const std::string& digest);
   std::optional<std::string> consumeEmailReset(const std::string& digest,const std::string& password);
   bool userExists(const std::string& user);
