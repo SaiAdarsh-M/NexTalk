@@ -17,6 +17,12 @@ int main() {
   assert(encrypted.find(rfcSeed)==std::string::npos && cipher.decrypt(encrypted,"alice")==rfcSeed);
   bool rejected=false;try{cipher.decrypt(encrypted,"bob");}catch(const std::exception&){rejected=true;}assert(rejected);
   const std::string a="correct horse battery staple", b="another long password";
+  assert(auth::MinPasswordLength==6);
+  assert(!auth::validPassword("12345",true) && auth::validPassword("123456",true));
+  assert(!auth::validPassword(u8"ééééé",true) && auth::validPassword(u8"éééééé",true));
+  assert(!auth::validPassword(std::string("12345\xc0\xaf"),true));
+  assert(!auth::validPassword(std::string(1025,'a'),true));
+  assert(auth::validPassword("old",false)); // legacy login unchanged
   auto h=auth::hashPassword(a);
   assert(h.rfind("$argon2id$",0)==0 && h!=auth::hashPassword(a));
   assert(auth::verifyPassword(a,h) && !auth::verifyPassword(b,h));
@@ -63,10 +69,12 @@ int main() {
     assert(db.enableMfa("pending",cipher.encrypt(rfcSeed,"pending"),1));
     assert(!db.consumeMfa("pending",1) && db.consumeMfa("pending",2));
     auto reset=auth::tokenDigest(auth::randomHex());assert(db.issueEmailReset("pending",reset)=="pending@example.invalid");
-    assert(db.consumeEmailReset(reset,b)=="pending" && !db.consumeEmailReset(reset,a));
-    assert(db.validateUser("pending",b) && !db.accountSecurity("pending").mfaCipher.empty());
-    assert(db.resetWithRecovery("pending",recovery,a) && !db.resetWithRecovery("pending",recovery,b));
-    assert(db.validateUser("pending",a) && db.accountSecurity("pending").mfaCipher.empty() && !db.accountSecurity("pending").hasRecovery);
+    assert(!db.consumeEmailReset(reset,"12345"));
+    assert(db.consumeEmailReset(reset,"demo42")=="pending" && !db.consumeEmailReset(reset,a));
+    assert(db.validateUser("pending","demo42") && !db.accountSecurity("pending").mfaCipher.empty());
+    assert(!db.resetWithRecovery("pending",recovery,"12345"));
+    assert(db.resetWithRecovery("pending",recovery,"demo43") && !db.resetWithRecovery("pending",recovery,b));
+    assert(db.validateUser("pending","demo43") && db.accountSecurity("pending").mfaCipher.empty() && !db.accountSecurity("pending").hasRecovery);
     db.deleteAccount("pending");assert(!db.emailVerified("pending"));
     db.audit("login","denied");
     db.audit("login","succeeded","legacy");
@@ -76,7 +84,7 @@ int main() {
     assert(!db.registerUser("placeholder",a)); // never claim old conversations
     assert(!db.registerUser("orphan",a));
     assert(!db.registerUser("alice","short"));
-    assert(db.registerUser("alice",a) && db.registerUser("bob",b) && db.registerUser("carol",a));
+    assert(db.registerUser("alice",a) && db.registerUser("bob","demo44") && db.registerUser("carol",a));
     assert(!db.registerUser("alice",b));
     assert(db.validateUser("alice",a) && !db.validateUser("alice",b));
     assert(!db.validateUser("alice' OR 1=1 --",a));
@@ -92,9 +100,10 @@ int main() {
     assert(db.getMessages("bob").empty() && db.getMessages("alice").size()==1);
     assert(db.deleteForEveryone("m1","alice"));
     assert(db.getMessages("alice")[0][3]=="This message was deleted");
-    assert(db.updatePassword("alice",b) && !db.validateUser("alice",a) && db.validateUser("alice",b));
+    assert(!db.updatePassword("alice","12345"));
+    assert(db.updatePassword("alice","demo45") && !db.validateUser("alice",a) && db.validateUser("alice","demo45"));
     db.deleteAccount("alice");
-    assert(!db.validateUser("alice",b) && db.getMessages("bob").empty());
+    assert(!db.validateUser("alice","demo45") && db.getMessages("bob").empty());
   }
   // The active DB no longer has plaintext credentials or legacy password column.
   assert(sqlite3_open(path,&legacy)==SQLITE_OK);
