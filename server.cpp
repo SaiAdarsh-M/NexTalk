@@ -307,12 +307,18 @@ int main() {
     CROW_ROUTE(app,"/register").methods(crow::HTTPMethod::Post)(safe([&](const crow::request& req) {
       if (!limiter.allow("register:"+req.remote_ip_address,5)) { auditEvent(db,"registration","rate_limited"); return error(429,"Try again later"); }
       auto body = parse(req.body);
+      if (!body.has("username") || body["username"].t() != crow::json::type::String ||
+          !auth::validNewUsername(body["username"].s()))
+        return error(400,"Use a 1-64 character username (letters, digits, _, ., -)");
+      if (!body.has("password") || body["password"].t() != crow::json::type::String ||
+          !auth::validPassword(body["password"].s(),true))
+        return error(400,"Use at least 6 characters (maximum 1024 UTF-8 bytes)");
       string user=field(body,"username",64), password=field(body,"password",1024);
-      if (!auth::validNewUsername(user) || !auth::validPassword(password,true))
-        return error(400,"Use a 1-64 character username (letters, digits, _, ., -) and a password of at least 12 characters");
       string email;
       if(gmail.available()) {
-        email=auth::normalizeEmail(field(body,"email",254));
+        if (!body.has("email") || body["email"].t()!=crow::json::type::String)
+          return error(400,"Enter an email address to verify your account");
+        email=auth::normalizeEmail(body["email"].s());
         if(!auth::validEmail(email))return error(400,"Enter a valid email address");
       }
       if (!db.registerUser(user,password,email)) { auditEvent(db,"registration","denied"); return error(409,"Username unavailable"); }
@@ -352,7 +358,7 @@ int main() {
       sockets.prune();
       crow::response res(204); res.set_header("Set-Cookie",sessionCookie(cfg,"",true)); return res;
     }));
-    CROW_ROUTE(app,"/auth/config")([&] {crow::json::wvalue result;result["emailAvailable"]=gmail.available();return crow::response(200,result);});
+    CROW_ROUTE(app,"/auth/config")([&] {crow::json::wvalue result;result["emailAvailable"]=gmail.available();result["minPasswordLength"]=static_cast<int>(auth::MinPasswordLength);return crow::response(200,result);});
     CROW_ROUTE(app,"/email/resend").methods(crow::HTTPMethod::Post)(safe([&](const crow::request& req) {
       if(!gmail.available())return error(503,"Email delivery unavailable");
       if(!limiter.allow("email-resend-ip:"+req.remote_ip_address,5))return error(429,"Try again later");
@@ -390,7 +396,7 @@ int main() {
     CROW_ROUTE(app,"/email/reset/confirm").methods(crow::HTTPMethod::Post)(safe([&](const crow::request& req) {
       if(!limiter.allow("email-reset-confirm:"+req.remote_ip_address,10))return error(429,"Try again later");
       auto body=parse(req.body);auto token=field(body,"token",64),password=field(body,"newPassword",1024);
-      if(!auth::validPassword(password,true))return error(400,"Use at least 12 characters");
+      if(!auth::validPassword(password,true))return error(400,"Use at least 6 characters (maximum 1024 UTF-8 bytes)");
       auto user=auth::validToken(token)?db.consumeEmailReset(auth::tokenDigest(token),password):nullopt;
       if(!user)return error(400,"Invalid, expired or already-used reset link");
       revokeAccount(*user);auditEvent(db,"email_reset","succeeded",*user);
@@ -413,7 +419,7 @@ int main() {
       auto body=parse(req.body);auto user=field(body,"username",128);
       auto code=field(body,"recoveryCode",64), password=field(body,"newPassword",1024);
       if(!limiter.allow("recovery-reset-user:"+user,5)) return error(429,"Try again later");
-      if(!auth::validPassword(password,true)) return error(400,"Use at least 12 characters");
+      if(!auth::validPassword(password,true)) return error(400,"Use at least 6 characters (maximum 1024 UTF-8 bytes)");
       if(!auth::validToken(code) || !db.resetWithRecovery(user,auth::tokenDigest(code),password)) {
         auditEvent(db,"recovery_reset","denied");return error(401,"Invalid recovery credentials");
       }
@@ -472,7 +478,7 @@ int main() {
         if (!limiter.allow("password:"+s.user,5)) return error(429,"Try again later");
         auto body=parse(req.body);
         string oldPass=field(body,"oldPassword",1024), newPass=field(body,"newPassword",1024);
-        if (!auth::validPassword(newPass,true)) return error(400,"Use at least 12 characters");
+        if (!auth::validPassword(newPass,true)) return error(400,"Use at least 6 characters (maximum 1024 UTF-8 bytes)");
         if (!db.validateUser(s.user,oldPass) || !verifyMfa(s.user,body)) { auditEvent(db,"password_change","denied",s.user); return error(403,"Wrong password or authenticator code"); }
         if (!db.updatePassword(s.user,newPass)) return error(500,"Password update failed");
         revokeAccount(s.user);

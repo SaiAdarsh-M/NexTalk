@@ -9,7 +9,7 @@ def totp(secret, step):
 
 with socket.socket() as sock:
     sock.bind(('127.0.0.1',0));port=sock.getsockname()[1]
-origin='http://localhost:3000';password='Synthetic test password 1';new='Synthetic test password 2'
+origin='http://localhost:3000';password='Synthetic test password 1';new='demo43'
 def request(method,path,body=None,cookie=None):
     headers={'Origin':origin}
     if cookie:headers['Cookie']=cookie
@@ -50,6 +50,7 @@ with tempfile.TemporaryDirectory() as tmp:
         expect(401,'POST','/login',{'username':'recover-test','password':password,'otp':totp(seed,step)})
         expect(403,'POST','/changePassword',{'oldPassword':password,'newPassword':new},session)
         expect(401,'POST','/recovery/reset',{'username':'recover-test','newPassword':new,'recoveryCode':first})
+        expect(400,'POST','/recovery/reset',{'username':'recover-test','newPassword':'12345','recoveryCode':recovery})
         expect(204,'POST','/recovery/reset',{'username':'recover-test','newPassword':new,'recoveryCode':recovery})
         expect(401,'GET','/me',cookie=session)
         expect(401,'POST','/recovery/reset',{'username':'recover-test','newPassword':password,'recoveryCode':recovery})

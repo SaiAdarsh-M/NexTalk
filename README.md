@@ -45,8 +45,8 @@ binds the backend to loopback only and is for development, never production.
 
 ## Authentication design
 
-1. `POST /register` accepts username/password JSON. New passwords must be 12–1024
-   bytes. libsodium's Argon2id interactive profile creates a randomly salted,
+1. `POST /register` accepts username/password JSON. New passwords must contain at least 6 Unicode code points and at most 1024
+   UTF-8 bytes. Longer passwords are strongly recommended. libsodium's Argon2id interactive profile creates a randomly salted,
    encoded password hash. The password itself is not persisted.
 2. `POST /login` verifies the stored hash, rotates the browser's existing
    session, and sets a host-only `__Host-nextalk_session` cookie in production
