@@ -139,13 +139,14 @@ class RateLimiter {
   struct Entry { unsigned count; Clock::time_point end; };
   std::unordered_map<std::string, Entry> entries_;
 public:
-  bool allow(const std::string& key, unsigned limit, Clock::time_point now = Clock::now()) {
+  bool allow(const std::string& key, unsigned limit, Clock::time_point now = Clock::now(),
+             std::chrono::seconds window = std::chrono::minutes(1)) {
     for (auto it = entries_.begin(); it != entries_.end(); )
       if (it->second.end <= now) it = entries_.erase(it); else ++it;
     auto it = entries_.find(key);
     if (it == entries_.end()) {
       if (entries_.size() >= 10000) return false;
-      entries_.emplace(key, Entry{1, now + std::chrono::minutes(1)});
+      entries_.emplace(key, Entry{1, now + window});
       return true;
     }
     if (it->second.count >= limit) return false;

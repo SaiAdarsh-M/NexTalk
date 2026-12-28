@@ -272,11 +272,17 @@ int main() {
     auto revokeAccount = [&](const string& user) {
       pendingMfa.erase(user); sessions.revokeUser(user); sockets.prune();
     };
-    auto sendVerify = [&](const string& user,const string& email) {
+    auto mailResponse = [&](int code,const optional<string>& receipt) {
+      crow::json::wvalue result;
+      result["mailStatus"]=receipt?"queued":"failed";
+      if(receipt)result["mailReceipt"]=*receipt;
+      else cerr<<"Account email queue unavailable\n";
+      return crow::response(code,result);
+    };
+    auto sendVerify = [&](const string& user,const string& email) -> optional<string> {
       auto token=auth::randomHex();
-      if(!db.setEmailVerification(user,email,auth::tokenDigest(token))) return false;
-      if(!mail.enqueue(email,cfg.origin+"/#verify-email="+token,true)) cerr<<"Account email queue unavailable\n";
-      return true;
+      if(!db.setEmailVerification(user,email,auth::tokenDigest(token)))return nullopt;
+      return mail.enqueue(email,cfg.origin+"/#verify-email="+token,auth::MailKind::Verify);
     };
     auto sendMessage = [&](const string& actor, const string& receiver, const string& text) {
       string id = auth::randomHex();
@@ -323,7 +329,7 @@ int main() {
       }
       if (!db.registerUser(user,password,email)) { auditEvent(db,"registration","denied"); return error(409,"Username unavailable"); }
       auditEvent(db,"registration","succeeded",user);
-      if(gmail.available()) {sendVerify(user,email);return crow::response(201,"Verification required");}
+      if(gmail.available())return mailResponse(201,sendVerify(user,email));
       crow::json::wvalue notice; notice["type"]="new_user"; notice["user"]=user; sockets.broadcast(notice);
       return crow::response(201,"Registered");
     }));
@@ -358,7 +364,7 @@ int main() {
       sockets.prune();
       crow::response res(204); res.set_header("Set-Cookie",sessionCookie(cfg,"",true)); return res;
     }));
-    CROW_ROUTE(app,"/auth/config")([&] {crow::json::wvalue result;result["emailAvailable"]=gmail.available();result["minPasswordLength"]=static_cast<int>(auth::MinPasswordLength);return crow::response(200,result);});
+    CROW_ROUTE(app,"/auth/config")([&] {crow::json::wvalue result;result["emailAvailable"]=gmail.available();result["minPasswordLength"]=static_cast<int>(auth::MinPasswordLength);result["mailReceipts"]=true;return crow::response(200,result);});
     CROW_ROUTE(app,"/email/resend").methods(crow::HTTPMethod::Post)(safe([&](const crow::request& req) {
       if(!gmail.available())return error(503,"Email delivery unavailable");
       if(!limiter.allow("email-resend-ip:"+req.remote_ip_address,5))return error(429,"Try again later");
@@ -366,7 +372,7 @@ int main() {
       if(!auth::validEmail(email))return error(400,"Enter a valid email address");
       if(!limiter.allow("email-resend-user:"+user,2))return error(429,"Try again later");
       if(!db.validateUser(user,password,true) || !db.emailPendingRequired(user))return error(403,"Unable to resend verification");
-      sendVerify(user,email);return crow::response(202,"Verification requested");
+      return mailResponse(202,sendVerify(user,email));
     }));
     CROW_ROUTE(app,"/email/enroll").methods(crow::HTTPMethod::Post)(protectedRoute([&](const crow::request& req,const auth::Session& s) {
       if(!gmail.available())return error(503,"Email delivery unavailable");
@@ -374,8 +380,9 @@ int main() {
       auto body=parse(req.body);auto email=auth::normalizeEmail(field(body,"email",254));
       if(!auth::validEmail(email))return error(400,"Enter a valid email address");
       if(!db.validateUser(s.user,field(body,"password",1024))||!verifyMfa(s.user,body))return error(403,"Wrong password or authenticator code");
-      if(!sendVerify(s.user,email))return error(409,"Email is already verified");
-      auditEvent(db,"email_enroll","requested",s.user);return crow::response(202,"Verification requested");
+      if(db.emailVerified(s.user))return error(409,"Email is already verified");
+      auditEvent(db,"email_enroll","requested",s.user);
+      return mailResponse(202,sendVerify(s.user,email));
     }));
     CROW_ROUTE(app,"/email/verify").methods(crow::HTTPMethod::Post)(safe([&](const crow::request& req) {
       if(!limiter.allow("email-verify:"+req.remote_ip_address,20))return error(429,"Try again later");
@@ -383,15 +390,41 @@ int main() {
       if(!auth::validToken(token) || !db.verifyEmail(auth::tokenDigest(token)))return error(400,"Invalid, expired or already-used verification link");
       auditEvent(db,"email_verify","succeeded");return crow::response(204);
     }));
+    CROW_ROUTE(app,"/email/status").methods(crow::HTTPMethod::Post)(safe([&](const crow::request& req) {
+      if(!limiter.allow("mail-status-ip:"+req.remote_ip_address,120))return error(429,"Try again later");
+      auto receipt=field(parse(req.body),"receipt",64);
+      auto status=mail.status(receipt);
+      if(!status)return error(404,"Email send status has expired or is unavailable");
+      crow::json::wvalue result;result["mailStatus"]=*status;return crow::response(200,result);
+    }));
     CROW_ROUTE(app,"/email/reset/request").methods(crow::HTTPMethod::Post)(safe([&](const crow::request& req) {
       if(!gmail.available())return error(503,"Email delivery unavailable");
       if(!limiter.allow("email-reset-ip:"+req.remote_ip_address,5))return error(429,"Try again later");
-      auto user=field(parse(req.body),"username",128);
-      if(!limiter.allow("email-reset-user:"+user,2))return error(429,"Try again later");
-      auto token=auth::randomHex();auto email=db.issueEmailReset(user,auth::tokenDigest(token));
-      if(email && !mail.enqueue(*email,cfg.origin+"/#reset-email="+token,false))cerr<<"Account email queue unavailable\n";
-      // Same response for unknown and unverified accounts; mail is sent asynchronously.
-      return crow::response(202,"If eligible, a reset link will be sent");
+      auto body=parse(req.body);
+      auto user=field(body,"username",128);
+      if(!body.has("email")||body["email"].t()!=crow::json::type::String)
+        return error(400,"Enter your registered email address");
+      auto email=auth::normalizeEmail(body["email"].s());
+      if(!auth::validEmail(email))return error(400,"Enter a valid email address");
+      const auto now=auth::Clock::now();
+      auto addressKey=auth::tokenDigest(auth::recoveryRateAddress(email));
+      // The dedicated free sender must not be available as a bulk mail relay.
+      if(!limiter.allow("email-reset-global-hour",20,now,chrono::hours(1))||
+         !limiter.allow("email-reset-global-day",100,now,chrono::hours(24))||
+         !limiter.allow("email-reset-user:"+user,3,now,chrono::hours(1))||
+         !limiter.allow("email-reset-address:"+addressKey,3,now,chrono::hours(1)))
+        return error(429,"Email recovery rate limit reached. Try again later.");
+      // Return the same delivery status for all syntactically valid pairs.
+      // Only the mailbox owner learns which recovery options are available.
+      auto token=auth::randomHex();
+      auto state=db.recoveryEmailState(user,email);
+      auto kind=auth::MailKind::NoMatch;
+      string link;
+      if(state==Database::RecoveryEmailState::Unverified)kind=auth::MailKind::Unverified;
+      if(state==Database::RecoveryEmailState::Verified && db.issueEmailReset(user,email,auth::tokenDigest(token))) {
+        kind=auth::MailKind::Reset;link=cfg.origin+"/#reset-email="+token;
+      }
+      return mailResponse(202,mail.enqueue(email,link,kind));
     }));
     CROW_ROUTE(app,"/email/reset/confirm").methods(crow::HTTPMethod::Post)(safe([&](const crow::request& req) {
       if(!limiter.allow("email-reset-confirm:"+req.remote_ip_address,10))return error(429,"Try again later");
