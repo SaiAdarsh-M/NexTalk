@@ -30,7 +30,9 @@ public:
   bool emailPendingRequired(const std::string& user);
   bool setEmailVerification(const std::string& user,const std::string& email,const std::string& digest);
   bool verifyEmail(const std::string& digest);
-  std::optional<std::string> issueEmailReset(const std::string& user,const std::string& digest);
+  enum class RecoveryEmailState { NoMatch, Unverified, Verified };
+  RecoveryEmailState recoveryEmailState(const std::string& user,const std::string& email);
+  bool issueEmailReset(const std::string& user,const std::string& email,const std::string& digest);
   std::optional<std::string> consumeEmailReset(const std::string& digest,const std::string& password);
   bool userExists(const std::string& user);
   struct AccountSecurity { bool hasRecovery=false; std::string mfaCipher; std::int64_t lastStep=-1; };
