@@ -12,8 +12,8 @@ from websockets.sync.client import connect
 from websockets.exceptions import InvalidStatus, ConnectionClosed
 
 ORIGIN = "http://localhost:3000"
-PASS = "A long example password 91"
-NEW = "A different long password 28"
+PASS = "demo41"
+NEW = "demo42"
 with socket.socket() as sock:
     sock.bind(("127.0.0.1", 0))
     port = sock.getsockname()[1]
@@ -95,7 +95,7 @@ with tempfile.TemporaryDirectory() as tmp:
             expect(401, "POST", route, {})
         reject_ws()
         expect(403,"POST","/register",{"username":"alice","password":PASS},origin="https://untrusted.example")
-        expect(400,"POST","/register",{"username":"short","password":"weak"})
+        expect(400,"POST","/register",{"username":"short","password":"12345"})
         for name in ("alice","bob","carol"):
             expect(201,"POST","/register",{"username":name,"password":PASS})
         expect(409,"POST","/register",{"username":"alice","password":PASS})
@@ -128,6 +128,7 @@ with tempfile.TemporaryDirectory() as tmp:
             send(a,type="delete_for_everyone",id=mid)
             until(b,"delete",lambda m:m["id"]==mid)
             expect(403,"POST","/deleteAccount",{"username":"bob","password":"wrong"},alice)
+            expect(400,"POST","/changePassword",{"oldPassword":PASS,"newPassword":"12345"},alice)
             expect(204,"POST","/changePassword",{"username":"bob","oldPassword":PASS,"newPassword":NEW},alice)
             expect(401,"GET","/me",cookie=alice)
             reject_ws(alice)
