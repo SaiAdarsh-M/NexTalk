@@ -57,8 +57,37 @@ inline bool validUsername(const std::string& name) {
   for (unsigned char c : name) if (c < 32 || c == 127) return false;
   return true;
 }
+inline constexpr size_t MinPasswordLength = 6;
 inline bool validPassword(const std::string& pass, bool newPassword = false) {
-  return pass.size() >= (newPassword ? 12u : 1u) && pass.size() <= 1024 && pass.find('\0') == std::string::npos;
+  if (pass.empty() || pass.size() > 1024 || pass.find('\0') != std::string::npos) return false;
+  // Preserve legacy login compatibility. For new passwords count UTF-8 code
+  // points, not bytes, and reject malformed, overlong or surrogate encodings.
+  if (!newPassword) return true;
+  size_t count = 0;
+  for (size_t i = 0; i < pass.size(); ++count) {
+    const auto lead = static_cast<unsigned char>(pass[i++]);
+    if (lead < 0x80) continue;
+    size_t continuation = 0;
+    unsigned char low = 0x80, high = 0xbf;
+    if (lead >= 0xc2 && lead <= 0xdf) continuation = 1;
+    else if (lead >= 0xe0 && lead <= 0xef) {
+      continuation = 2;
+      if (lead == 0xe0) low = 0xa0;
+      if (lead == 0xed) high = 0x9f;
+    } else if (lead >= 0xf0 && lead <= 0xf4) {
+      continuation = 3;
+      if (lead == 0xf0) low = 0x90;
+      if (lead == 0xf4) high = 0x8f;
+    } else return false;
+    if (continuation > pass.size() - i) return false;
+    const auto first = static_cast<unsigned char>(pass[i++]);
+    if (first < low || first > high) return false;
+    for (size_t j = 1; j < continuation; ++j) {
+      const auto c = static_cast<unsigned char>(pass[i++]);
+      if (c < 0x80 || c > 0xbf) return false;
+    }
+  }
+  return count >= MinPasswordLength;
 }
 
 using Clock = std::chrono::steady_clock;
