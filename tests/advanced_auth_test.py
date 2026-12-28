@@ -55,7 +55,7 @@ with tempfile.TemporaryDirectory() as tmp:
         expect(401,'GET','/me',cookie=session)
         expect(401,'POST','/recovery/reset',{'username':'recover-test','newPassword':password,'recoveryCode':recovery})
         recovered=login(pw=new);_,data=expect(200,'GET','/me',cookie=recovered);state=json.loads(data);assert not state['mfaEnabled'] and not state['recoveryConfigured']
-        expect(503,'POST','/email/reset/request',{'username':'recover-test','email':'recovery@example.invalid'})
+        expect(503,'POST','/email/reset/request',{'username':'recover-test'})
         expect(404,'POST','/email/status',{'receipt':secrets.token_hex(32)})
         expect(204,'POST','/deleteAccount',{'password':new},recovered)
         print('PASS: recovery rotation, MFA enrollment, replay rejection, recovery consumption and session revocation')

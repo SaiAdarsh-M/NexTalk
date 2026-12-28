@@ -3,6 +3,7 @@
 #include "src/security/Auth.h"
 #include "src/security/Mfa.h"
 #include "src/security/Gmail.h"
+#include "src/security/EmailRecovery.h"
 #include "src/utils/Database.h"
 
 #include <algorithm>
@@ -272,9 +273,10 @@ int main() {
     auto revokeAccount = [&](const string& user) {
       pendingMfa.erase(user); sessions.revokeUser(user); sockets.prune();
     };
-    auto mailResponse = [&](int code,const optional<string>& receipt) {
+    auto mailResponse = [&](int code,const optional<string>& receipt,const string& hint = "") {
       crow::json::wvalue result;
       result["mailStatus"]=receipt?"queued":"failed";
+      if(!hint.empty())result["emailHint"]=hint;
       if(receipt)result["mailReceipt"]=*receipt;
       else cerr<<"Account email queue unavailable\n";
       return crow::response(code,result);
@@ -402,29 +404,25 @@ int main() {
       if(!limiter.allow("email-reset-ip:"+req.remote_ip_address,5))return error(429,"Try again later");
       auto body=parse(req.body);
       auto user=field(body,"username",128);
-      if(!body.has("email")||body["email"].t()!=crow::json::type::String)
-        return error(400,"Enter your registered email address");
-      auto email=auth::normalizeEmail(body["email"].s());
-      if(!auth::validEmail(email))return error(400,"Enter a valid email address");
-      const auto now=auth::Clock::now();
-      auto addressKey=auth::tokenDigest(auth::recoveryRateAddress(email));
-      // The dedicated free sender must not be available as a bulk mail relay.
-      if(!limiter.allow("email-reset-global-hour",20,now,chrono::hours(1))||
-         !limiter.allow("email-reset-global-day",100,now,chrono::hours(24))||
-         !limiter.allow("email-reset-user:"+user,3,now,chrono::hours(1))||
-         !limiter.allow("email-reset-address:"+addressKey,3,now,chrono::hours(1)))
-        return error(429,"Email recovery rate limit reached. Try again later.");
-      // Return the same delivery status for all syntactically valid pairs.
-      // Only the mailbox owner learns which recovery options are available.
-      auto token=auth::randomHex();
-      auto state=db.recoveryEmailState(user,email);
-      auto kind=auth::MailKind::NoMatch;
-      string link;
-      if(state==Database::RecoveryEmailState::Unverified)kind=auth::MailKind::Unverified;
-      if(state==Database::RecoveryEmailState::Verified && db.issueEmailReset(user,email,auth::tokenDigest(token))) {
-        kind=auth::MailKind::Reset;link=cfg.origin+"/#reset-email="+token;
+      if(!auth::validUsername(user))return error(400,"Enter a valid username");
+      // Old cached clients can still send an email matching the stored address.
+      optional<string> legacyEmail;
+      if(body.has("email")) {
+        legacyEmail=auth::normalizeEmail(field(body,"email",254));
+        if(!auth::validEmail(*legacyEmail))return error(400,"Enter a valid email address");
       }
-      return mailResponse(202,mail.enqueue(email,link,kind));
+      auto result=auth::requestEmailReset(db,mail,limiter,user,cfg.origin,legacyEmail);
+      switch(result.outcome) {
+        case auth::EmailResetOutcome::RateLimited:
+          return error(429,"Email recovery rate limit reached. Try again later.");
+        case auth::EmailResetOutcome::NoEmail:
+          return error(404,"No registered recovery email is available for this username. Check the username or use your recovery code.");
+        case auth::EmailResetOutcome::Unverified:
+          return error(409,"Your registered email is not verified. Use Resend verification if you know your password, or use your recovery code.");
+        case auth::EmailResetOutcome::Requested:
+          return mailResponse(202,result.receipt,result.hint);
+      }
+      return error(500,"Email recovery request failed");
     }));
     CROW_ROUTE(app,"/email/reset/confirm").methods(crow::HTTPMethod::Post)(safe([&](const crow::request& req) {
       if(!limiter.allow("email-reset-confirm:"+req.remote_ip_address,10))return error(429,"Try again later");
