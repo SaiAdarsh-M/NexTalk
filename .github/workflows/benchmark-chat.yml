@@ -1,0 +1,30 @@
+name: Authenticated WebSocket benchmark
+on:
+  push:
+    branches:
+      - benchmark/authenticated-chat
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  benchmark:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install C++ build prerequisites
+        run: sudo apt-get update && sudo apt-get install -y libasio-dev libsqlite3-dev libsodium-dev libssl-dev libcurl4-openssl-dev
+      - name: Compile unchanged backend
+        run: bash build.sh
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install benchmark client
+        run: python -m pip install websockets==16.0
+      - name: Measure authenticated loopback WebSockets
+        run: |
+          set -euo pipefail
+          ulimit -n 16384
+          python -u tests/benchmark_chat.py --connections 2000
