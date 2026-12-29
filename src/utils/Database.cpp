@@ -180,10 +180,12 @@ bool Database::setEmailVerification(const std::string& user,const std::string& e
                  "ON CONFLICT(user) DO UPDATE SET address=excluded.address,verify_digest=excluded.verify_digest,verify_expires=excluded.verify_expires "
                  "WHERE account_email.verified=0;");s.bind(1,user);s.bind(2,email);s.bind(3,digest);s.done();return sqlite3_changes(db)==1;
 }
-bool Database::verifyEmail(const std::string& digest) {
+std::optional<std::string> Database::verifyEmail(const std::string& digest) {
   Statement s(db,"UPDATE account_email AS e SET verified=1,verify_digest=NULL,verify_expires=NULL "
                  "WHERE verify_digest=? AND verified=0 AND verify_expires>CAST(strftime('%s','now') AS INTEGER) "
-                 "AND NOT EXISTS(SELECT 1 FROM account_email o WHERE o.address=e.address AND o.verified=1);");s.bind(1,digest);s.done();return sqlite3_changes(db)==1;
+                 "AND NOT EXISTS(SELECT 1 FROM account_email o WHERE o.address=e.address AND o.verified=1) RETURNING user;");
+  s.bind(1,digest);if(!s.row())return std::nullopt;
+  auto user=s.text(0);s.done();return user;
 }
 std::optional<Database::RecoveryEmail> Database::recoveryEmail(const std::string& user) {
   Statement s(db,"SELECT e.address,e.verified FROM account_email e JOIN users u ON u.name=e.user WHERE e.user=? AND u.password_hash IS NOT NULL;");
@@ -288,7 +290,7 @@ bool Database::insertMessage(const std::string& id, const std::string& sender,
   s.bind(1,id); s.bind(2,sender); s.bind(3,receiver); s.bind(4,content); s.done(); return true;
 }
 std::vector<std::vector<std::string>> Database::getMessages(const std::string& actor) {
-  Statement s(db, "SELECT id,sender,receiver,content,timestamp,status,deleted_for FROM messages m "
+  Statement s(db, "SELECT id,sender,receiver,content,timestamp,status,deleted_for,is_deleted FROM messages m "
                   "WHERE (sender=? OR receiver=?) AND NOT EXISTS "
                   "(SELECT 1 FROM hidden_messages h WHERE h.message_id=m.id AND h.user=?) "
                   "AND instr(','||coalesce(deleted_for,'')||',', ','||?||',')=0 "
@@ -297,7 +299,7 @@ std::vector<std::vector<std::string>> Database::getMessages(const std::string& a
   std::vector<std::vector<std::string>> rows;
   while (s.row()) {
     std::vector<std::string> row;
-    for (int i=0;i<7;++i) row.push_back(s.text(i));
+    for (int i=0;i<8;++i) row.push_back(s.text(i));
     rows.push_back(std::move(row));
   }
   return rows;
@@ -319,6 +321,16 @@ void Database::markAllSeen(const std::string& actor, const std::string& peer) {
 void Database::markDelivered(const std::string& id, const std::string& actor) {
   Statement s(db, "UPDATE messages SET status='delivered' WHERE id=? AND sender=? AND status='sent';");
   s.bind(1,id); s.bind(2,actor); s.done();
+}
+std::vector<std::pair<std::string,std::string>> Database::markPendingDelivered(const std::string& recipient) {
+  Statement s(db,"UPDATE messages AS m SET status='delivered' WHERE receiver=? AND status='sent' "
+                 "AND NOT EXISTS(SELECT 1 FROM hidden_messages h WHERE h.message_id=m.id AND h.user=?) "
+                 "AND instr(','||coalesce(deleted_for,'')||',', ','||?||',')=0 "
+                 "RETURNING id,sender;");
+  for(int i=1;i<=3;++i)s.bind(i,recipient);
+  std::vector<std::pair<std::string,std::string>> delivered;
+  while(s.row())delivered.emplace_back(s.text(0),s.text(1));
+  return delivered;
 }
 bool Database::deleteForMe(const std::string& id, const std::string& actor) {
   if (!messagePeer(id, actor)) return false;
