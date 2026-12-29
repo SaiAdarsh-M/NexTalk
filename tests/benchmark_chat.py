@@ -27,7 +27,7 @@ from websockets.protocol import State
 
 ORIGIN = "http://localhost:3000"
 HOST = "127.0.0.1"
-LIMIT = 2000
+LIMIT = 10000
 PER_USER = 8
 PORT = 0
 PASSWORD = secrets.token_urlsafe(24)
@@ -61,7 +61,7 @@ def fixture(count):
     for n in range(count):
         # Linux routes all of 127/8 over loopback. Each account is an independent
         # simulated client with one register and one login under existing limits.
-        source = f"127.0.0.{n + 2}"
+        source = f"127.0.{1 + n // 254}.{1 + n % 254}"
         user = f"bench_{n:03}"
         body = {"username": user, "password": PASSWORD}
         code, _, _ = http("POST", "/register", body, source=source)
@@ -186,16 +186,16 @@ async def latency(sender, recipient, pending, label, active):
          warmup_messages=10, **summary(samples))
 
 
-async def throughput(primary, pending, active):
+async def throughput(primary, pending, active, first_sender=4):
     # Ten independent sender/receiver pairs. No user exceeds the 120
     # messages/minute limiter (50 messages per sender in this batch).
-    pairs = [(primary[i], primary[i + 1]) for i in range(4, 24, 2)]
+    pairs = [(primary[i], primary[i + 1]) for i in range(first_sender, first_sender + 20, 2)]
     started = time.perf_counter()
 
     async def burst(n, source, target):
         futures = []
         for i in range(50):
-            key = f"burst-{n}-{i}"
+            key = f"burst-{active}-{n}-{i}"
             futures.append(await transmit(source, target, key, pending))
         return await asyncio.gather(*futures)
 
@@ -218,10 +218,14 @@ async def measure(users, target):
     primary = {}
     failed = Counter()
     user_count = (target + PER_USER - 1) // PER_USER
-    # Round-robin user assignment keeps each user below eight sockets.
-    assignments = [i for _ in range(PER_USER) for i in range(user_count)][:target]
+    # Open sockets in groups of 250 users, round-robin within each group.
+    # At 2,000 sockets this matches the earlier 250-user, eight-sockets/user test.
+    # At 10,000 sockets there are 1,250 users with eight sockets each.
+    assignments = [i for start in range(0, user_count, 250)
+                   for _ in range(PER_USER)
+                   for i in range(start, min(start + 250, user_count))][:target]
     assert assignments[:2] == [0, 1]
-    stages = sorted(set([2] + [n for n in (100, 500, 1000, 2000) if n <= target] + [target]))
+    stages = sorted(set([2] + [n for n in (100, 500, 1000, 2000, 5000, 7500, 10000) if n <= target] + [target]))
     attempts = 0
     successes = 0
     try:
@@ -241,7 +245,7 @@ async def measure(users, target):
                     clients.append(client)
                 attempts = end
             setup_seconds = time.perf_counter() - start
-            hold = 10 if stage == target else 2
+            hold = 10 if stage in (2000, target) else 2
             await asyncio.sleep(hold)
             active = sum(c.active() for c in clients)
             emit("connections", attempted=attempts,
@@ -253,6 +257,11 @@ async def measure(users, target):
                 if active != 2:
                     raise RuntimeError("Baseline connections did not remain active")
                 await latency(primary[0], primary[1], pending, "baseline", active)
+            if stage == 2000 and target > 2000:
+                if active != 2000 or successes != 2000:
+                    raise RuntimeError("The 2,000-socket comparison stage did not fully sustain its target")
+                await latency(primary[2], primary[3], pending, "loaded_2000", active)
+                await throughput(primary, pending, active, first_sender=4)
         active = sum(c.active() for c in clients)
         if active == LIMIT:
             # An extra independent user must be refused by the global socket cap.
@@ -271,10 +280,12 @@ async def measure(users, target):
             else:
                 await extra.close()
                 raise RuntimeError("Expected capacity guard to reject extra socket")
-        if active >= 2 and 2 in primary and 3 in primary:
-            await latency(primary[2], primary[3], pending, "loaded", active)
-        if all(i in primary and primary[i].active() for i in range(4, 24)):
-            await throughput(primary, pending, active)
+        latency_pair = (24, 25) if target > 2000 else (2, 3)
+        burst_start = 26 if target > 2000 else 4
+        if all(i in primary and primary[i].active() for i in latency_pair):
+            await latency(primary[latency_pair[0]], primary[latency_pair[1]], pending, "loaded", active)
+        if all(i in primary and primary[i].active() for i in range(burst_start, burst_start + 20)):
+            await throughput(primary, pending, active, first_sender=burst_start)
         active = sum(c.active() for c in clients)
         emit("final", attempted=attempts, active_sockets=active,
              successful_handshakes=successes, failure_types=dict(failed))
@@ -296,14 +307,15 @@ def main():
         raise SystemExit("This benchmark needs Linux loopback aliases; use the CI runner.")
     # Require four users and enough descriptors to safely measure the requested load.
     if not 32 <= args.connections <= LIMIT:
-        raise SystemExit("Choose a local target between 32 and 2000.")
+        raise SystemExit("Choose a local target between 32 and 10000.")
     soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
     if soft < args.connections + 128:
         raise SystemExit("Raise the local soft open-file limit first.")
     emit("environment", os=platform.platform(), cpu_count=os.cpu_count(),
          open_file_soft_limit=soft, requested_connections=args.connections,
          transport="loopback WebSocket, actual authenticated sessions, ephemeral SQLite",
-         server_concurrency="Crow concurrency 2 (one IO worker)", rate_limits="unchanged")
+         server_concurrency="Crow concurrency 2 (one IO worker)", global_socket_cap=LIMIT,
+         per_user_socket_cap=PER_USER, rate_limits="unchanged")
     executable = str(Path(args.server).resolve())
     with socket.socket() as sock:
         sock.bind((HOST, 0))

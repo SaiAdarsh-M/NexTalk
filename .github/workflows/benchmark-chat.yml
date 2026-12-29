@@ -1,9 +1,8 @@
-name: Authenticated WebSocket benchmark
+name: Authenticated 10000 WebSocket experiment
 on:
   push:
     branches:
-      - benchmark/authenticated-chat
-  workflow_dispatch:
+      - benchmark/authenticated-10k
 permissions:
   contents: read
 jobs:
@@ -16,8 +15,23 @@ jobs:
           persist-credentials: false
       - name: Install C++ build prerequisites
         run: sudo apt-get update && sudo apt-get install -y libasio-dev libsqlite3-dev libsodium-dev libssl-dev libcurl4-openssl-dev
-      - name: Compile unchanged backend
-        run: bash build.sh
+      - name: Compile local-only experimental backend with 10000 socket cap
+        run: |
+          set -euo pipefail
+          # Change exactly one limit in this runner's disposable checkout.
+          # The committed backend and production builds retain their 2000 cap.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path("server.cpp")
+          s = p.read_text()
+          old = "if (sockets.size() >= 2000) return false;"
+          new = "if (sockets.size() >= 10000) return false;"
+          assert s.count(old) == 1, "Unexpected socket cap"
+          p.write_text(s.replace(old, new))
+          PY
+          git diff -- server.cpp
+          bash build.sh
+          git restore -- server.cpp
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -26,5 +40,5 @@ jobs:
       - name: Measure authenticated loopback WebSockets
         run: |
           set -euo pipefail
-          ulimit -n 16384
-          python -u tests/benchmark_chat.py --connections 2000
+          ulimit -n 32768
+          python -u tests/benchmark_chat.py --connections 10000
