@@ -6,7 +6,7 @@ chat content are synthetic and live only in a temporary SQLite database.
 """
 import argparse
 import asyncio
-import http.client
+from http.client import HTTPConnection
 import json
 import math
 import os
@@ -38,7 +38,7 @@ def emit(kind, **data):
 
 
 def http(method, path, body=None, cookie=None, source=HOST):
-    conn = http.client.HTTPConnection(HOST, PORT, timeout=30,
+    conn = HTTPConnection(HOST, PORT, timeout=30,
                                       source_address=(source, 0))
     headers = {"Origin": ORIGIN}
     if body is not None:
