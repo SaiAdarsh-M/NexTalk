@@ -3,6 +3,7 @@
 #include <sqlite3.h>
 #include <string>
 #include <vector>
+#include <utility>
 #include <optional>
 #include <cstdint>
 
@@ -29,7 +30,8 @@ public:
   bool emailVerified(const std::string& user);
   bool emailPendingRequired(const std::string& user);
   bool setEmailVerification(const std::string& user,const std::string& email,const std::string& digest);
-  bool verifyEmail(const std::string& digest);
+  // Returns the verified account name for contact-list notification.
+  std::optional<std::string> verifyEmail(const std::string& digest);
   struct RecoveryEmail { std::string address; bool verified; };
   // Internal server use only; never serialize the stored address in a public response.
   std::optional<RecoveryEmail> recoveryEmail(const std::string& user);
@@ -56,6 +58,8 @@ public:
   bool markSeen(const std::string& id, const std::string& actor);
   void markAllSeen(const std::string& actor, const std::string& peer);
   void markDelivered(const std::string& id, const std::string& actor);
+  // For a newly connected recipient, return pending message IDs and senders.
+  std::vector<std::pair<std::string,std::string>> markPendingDelivered(const std::string& recipient);
   bool deleteForMe(const std::string& id, const std::string& actor);
   bool deleteForEveryone(const std::string& id, const std::string& actor);
   void setActiveChat(const std::string& actor, const std::string& peer);

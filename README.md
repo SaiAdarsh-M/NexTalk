@@ -190,3 +190,10 @@ The Gmail API sender is optional and disabled unless all four Gmail environment 
 4. Redeploy and verify delivery with an owned test mailbox. Confirm a verification link works once, an expired/reset link fails, and password reset preserves an enrolled authenticator. Never use real credentials in CI. The integration tests cover recovery and MFA with synthetic data and the database tests cover email token consumption; real Gmail delivery needs the owner's OAuth setup.
 
 For a live public service, use durable SQLite storage or a managed database, a durable mail queue, gateway abuse controls, and centralized audit storage. Free Render local storage is ephemeral; a restart/redeploy can lose accounts, recovery data, and messages. Redis-backed sessions remain a scaling decision, not required for one worker.
+
+
+## Chat reliability regression coverage
+
+Every authenticated WebSocket connection receives its own authoritative `chat_snapshot` (contacts and accessible message history) before later live events. It reconciles messages and deletions missed during disconnection without relying on stale browser state. After the snapshot is queued to the connected recipient, pending incoming messages become delivered, and both participants receive a `delivered` event. Delivery denotes server dispatch to a connected client, not proof of client storage or reading; only recipient read actions advance the status to seen. Verified registrations notify already-connected clients. History responses preserve the deleted-message flag.
+
+`tests/chat_flow_test.py` runs against temporary SQLite storage with synthetic users and no live mail. It covers multi-tab presence, typing, online and offline delivery, read receipts, message privacy, private/global deletion, and verified-account announcements. Large histories still need pagination/bounded synchronization before scaling to high-volume production use.

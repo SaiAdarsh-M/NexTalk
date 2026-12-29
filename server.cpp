@@ -178,9 +178,9 @@ public:
     for (auto& [socket,s] : sockets) if (!live(s)) dead.push_back(socket);
     for (auto* socket : dead) { disconnect(*socket); socket->close("Session ended",1008); }
   }
-  void add(Socket& socket, const auth::Session& session) {
+  bool add(Socket& socket, const auth::Session& session) {
     prune();
-    if (!live(session)) { socket.close("Session ended",1008); return; }
+    if (!live(session)) { socket.close("Session ended",1008); return false; }
     bool wasOnline = online(session.user);
     sockets.emplace(&socket,session);
     unordered_set<string> users;
@@ -190,6 +190,7 @@ public:
     crow::json::wvalue msg; msg["type"]="online_list"; msg["users"]=std::move(list);
     socket.send_text(msg.dump());
     if (!wasOnline) presence(session.user,"online");
+    return true;
   }
   optional<string> actor(Socket& socket) {
     auto it = sockets.find(&socket);
@@ -212,6 +213,24 @@ crow::json::wvalue message(const string& id, const string& sender, const string&
   crow::json::wvalue msg;
   msg["type"]="message"; msg["id"]=id; msg["sender"]=sender; msg["receiver"]=receiver;
   msg["text"]=text; msg["status"]=status; msg["time"]=time; return msg;
+}
+// Reuse the same authenticated projections for HTTP history and the ordered
+// WebSocket snapshot. No email, session token or other user's messages enter it.
+crow::json::wvalue::list chatUsers(Database& db) {
+  crow::json::wvalue::list list;
+  for(const auto& user:db.getUsers())list.emplace_back(user);
+  return list;
+}
+crow::json::wvalue::list chatMessages(Database& db,const string& actor) {
+  crow::json::wvalue::list list;
+  for(const auto& row:db.getMessages(actor)) {
+    crow::json::wvalue obj;
+    obj["id"]=row[0];obj["sender"]=row[1];obj["receiver"]=row[2];
+    obj["text"]=row[3];obj["time"]=row[4];obj["status"]=row[5];
+    obj["deleted"]=row[7]=="1";
+    list.emplace_back(std::move(obj));
+  }
+  return list;
 }
 string timestamp() {
   time_t now = time(nullptr);
@@ -389,7 +408,10 @@ int main() {
     CROW_ROUTE(app,"/email/verify").methods(crow::HTTPMethod::Post)(safe([&](const crow::request& req) {
       if(!limiter.allow("email-verify:"+req.remote_ip_address,20))return error(429,"Try again later");
       auto token=field(parse(req.body),"token",64);
-      if(!auth::validToken(token) || !db.verifyEmail(auth::tokenDigest(token)))return error(400,"Invalid, expired or already-used verification link");
+      auto verified=auth::validToken(token)?db.verifyEmail(auth::tokenDigest(token)):nullopt;
+      if(!verified)return error(400,"Invalid, expired or already-used verification link");
+      // Verification makes pending registrations available to connected users.
+      crow::json::wvalue notice;notice["type"]="new_user";notice["user"]=*verified;sockets.broadcast(notice);
       auditEvent(db,"email_verify","succeeded");return crow::response(204);
     }));
     CROW_ROUTE(app,"/email/status").methods(crow::HTTPMethod::Post)(safe([&](const crow::request& req) {
@@ -528,19 +550,10 @@ int main() {
       }));
 
     CROW_ROUTE(app,"/users")(protectedRoute([&](const crow::request&, const auth::Session&) {
-      crow::json::wvalue::list list;
-      for (const auto& user : db.getUsers()) list.emplace_back(user);
-      return crow::response(crow::json::wvalue(std::move(list)));
+      return crow::response(crow::json::wvalue(chatUsers(db)));
     }));
     CROW_ROUTE(app,"/messages")(protectedRoute([&](const crow::request&, const auth::Session& s) {
-      crow::json::wvalue::list list;
-      for (const auto& row : db.getMessages(s.user)) {
-        crow::json::wvalue obj;
-        obj["id"]=row[0]; obj["sender"]=row[1]; obj["receiver"]=row[2]; obj["text"]=row[3];
-        obj["time"]=row[4]; obj["status"]=row[5];
-        list.emplace_back(std::move(obj));
-      }
-      return crow::response(crow::json::wvalue(std::move(list)));
+      return crow::response(crow::json::wvalue(chatMessages(db,s.user)));
     }));
     CROW_ROUTE(app,"/send").methods(crow::HTTPMethod::Post)(protectedRoute(
       [&](const crow::request& req, const auth::Session& s) {
@@ -574,7 +587,25 @@ int main() {
         unique_ptr<auth::Session> s(static_cast<auth::Session*>(socket.userdata()));
         socket.userdata(nullptr);
         if (!s) { socket.close("Authentication required",1008); return; }
-        sockets.add(socket,*s);
+        if(!sockets.add(socket,*s))return;
+        try {
+          // Queue an authoritative snapshot before any subsequent live events.
+          // Like ordinary delivery receipts, "delivered" means dispatched to
+          // a connected client, not a read or durable client acknowledgement.
+          crow::json::wvalue snapshot;
+          snapshot["type"]="chat_snapshot";
+          snapshot["users"]=chatUsers(db);
+          snapshot["messages"]=chatMessages(db,s->user);
+          socket.send_text(snapshot.dump());
+          auto delivered=db.markPendingDelivered(s->user);
+          for(const auto& [id,sender]:delivered) {
+            crow::json::wvalue receipt;receipt["type"]="delivered";receipt["id"]=id;
+            sockets.send(sender,receipt);sockets.send(s->user,receipt);
+          }
+        } catch(const exception&) {
+          cerr<<"Chat snapshot failed\n";
+          sockets.disconnect(socket);socket.close("Chat sync unavailable",1011);
+        }
       })
       .onclose([&](Socket& socket,const string&,uint16_t) { sockets.disconnect(socket); })
       .onmessage([&](Socket& socket,const string& data,bool binary) {
