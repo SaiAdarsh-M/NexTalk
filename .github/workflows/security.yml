@@ -6,7 +6,7 @@ jobs:
   security:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: sudo apt-get update && sudo apt-get install -y libasio-dev libsqlite3-dev libsodium-dev libssl-dev libcurl4-openssl-dev
       - run: bash build.sh
       - run: g++ -std=c++17 -Wall -Wextra tests/auth_db_test.cpp src/utils/Database.cpp -o tests/auth_db_test -lsqlite3 -lsodium -lcrypto && ./tests/auth_db_test
@@ -21,7 +21,7 @@ jobs:
   container-smoke:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Reject committed runtime artifacts
         run: |
           tracked=$(git ls-files | grep -Ei '\.(db|sqlite|sqlite3)(-wal|-shm|-journal)?$|(^|/)(server|app)$|(^|/)\.env($|\.)' | grep -v '\.env\.example$' || true)
@@ -49,7 +49,7 @@ jobs:
   secret-scan:
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - name: Scan tracked source for secrets (redacted output)
         run: |
           set -euo pipefail
