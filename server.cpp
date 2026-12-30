@@ -348,7 +348,14 @@ int main() {
         email=auth::normalizeEmail(body["email"].s());
         if(!auth::validEmail(email))return error(400,"Enter a valid email address");
       }
-      if (!db.registerUser(user,password,email)) { auditEvent(db,"registration","denied"); return error(409,"Username unavailable"); }
+      auto registration=db.tryRegisterUser(user,password,email);
+      if(registration!=Database::RegistrationResult::Created) {
+        auditEvent(db,"registration","denied");
+        if(registration==Database::RegistrationResult::EmailUnavailable)
+          return error(409,"This email address is already registered. Log in or reset your password, or use a different email address.");
+        if(registration==Database::RegistrationResult::InvalidInput)return error(400,"Invalid registration details");
+        return error(409,"Username unavailable");
+      }
       auditEvent(db,"registration","succeeded",user);
       if(gmail.available())return mailResponse(201,sendVerify(user,email));
       crow::json::wvalue notice; notice["type"]="new_user"; notice["user"]=user; sockets.broadcast(notice);
@@ -393,6 +400,7 @@ int main() {
       if(!auth::validEmail(email))return error(400,"Enter a valid email address");
       if(!limiter.allow("email-resend-user:"+user,2))return error(429,"Try again later");
       if(!db.validateUser(user,password,true) || !db.emailPendingRequired(user))return error(403,"Unable to resend verification");
+      if(db.verifiedEmailInUse(email))return error(409,"This email address is already registered. Use a different email address to verify this account.");
       return mailResponse(202,sendVerify(user,email));
     }));
     CROW_ROUTE(app,"/email/enroll").methods(crow::HTTPMethod::Post)(protectedRoute([&](const crow::request& req,const auth::Session& s) {
@@ -402,6 +410,7 @@ int main() {
       if(!auth::validEmail(email))return error(400,"Enter a valid email address");
       if(!db.validateUser(s.user,field(body,"password",1024))||!verifyMfa(s.user,body))return error(403,"Wrong password or authenticator code");
       if(db.emailVerified(s.user))return error(409,"Email is already verified");
+      if(db.verifiedEmailInUse(email))return error(409,"This email address is already registered. Use a different email address to verify this account.");
       auditEvent(db,"email_enroll","requested",s.user);
       return mailResponse(202,sendVerify(s.user,email));
     }));

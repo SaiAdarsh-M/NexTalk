@@ -147,16 +147,27 @@ bool Database::healthy() {
   return true;
 }
 
-bool Database::registerUser(const std::string& user, const std::string& password,const std::string& email) {
-  if (!auth::validNewUsername(user) || !auth::validPassword(password, true)) return false;
+bool Database::verifiedEmailInUse(const std::string& email) {
+  if(email.empty())return false;
+  Statement s(db,"SELECT 1 FROM account_email WHERE address=? AND verified=1;");
+  s.bind(1,email);return s.row();
+}
+Database::RegistrationResult Database::tryRegisterUser(const std::string& user, const std::string& password,const std::string& email) {
+  if (!auth::validNewUsername(user) || !auth::validPassword(password, true)) return RegistrationResult::InvalidInput;
   exec("BEGIN IMMEDIATE;");
   try {
+    // Only verified addresses are reserved. Unverified signups must not be
+    // able to prevent the real email owner from registering and verifying.
+    if(verifiedEmailInUse(email)){exec("ROLLBACK;");return RegistrationResult::EmailUnavailable;}
     Statement s(db,"INSERT INTO users(name,password_hash) VALUES(?,?) ON CONFLICT(name) DO NOTHING;");
     s.bind(1,user);s.bind(2,auth::hashPassword(password));s.done();
-    if(sqlite3_changes(db)!=1){exec("ROLLBACK;");return false;}
+    if(sqlite3_changes(db)!=1){exec("ROLLBACK;");return RegistrationResult::UsernameUnavailable;}
     if(!email.empty()) {Statement e(db,"INSERT INTO account_email(user,address,required) VALUES(?,?,1);");e.bind(1,user);e.bind(2,email);e.done();}
-    exec("COMMIT;");return true;
+    exec("COMMIT;");return RegistrationResult::Created;
   } catch(...) {sqlite3_exec(db,"ROLLBACK;",nullptr,nullptr,nullptr);throw;}
+}
+bool Database::registerUser(const std::string& user, const std::string& password,const std::string& email) {
+  return tryRegisterUser(user,password,email)==RegistrationResult::Created;
 }
 bool Database::validateUser(const std::string& user, const std::string& password,bool allowPending) {
   if (!auth::validUsername(user) || !auth::validPassword(password)) return false;
@@ -176,9 +187,10 @@ bool Database::emailPendingRequired(const std::string& user) {
 }
 bool Database::setEmailVerification(const std::string& user,const std::string& email,const std::string& digest) {
   Statement s(db,"INSERT INTO account_email(user,address,verify_digest,verify_expires) "
-                 "VALUES(?,?,?,CAST(strftime('%s','now') AS INTEGER)+1800) "
+                 "SELECT ?,?,?,CAST(strftime('%s','now') AS INTEGER)+1800 "
+                 "WHERE NOT EXISTS(SELECT 1 FROM account_email WHERE address=? AND verified=1) "
                  "ON CONFLICT(user) DO UPDATE SET address=excluded.address,verify_digest=excluded.verify_digest,verify_expires=excluded.verify_expires "
-                 "WHERE account_email.verified=0;");s.bind(1,user);s.bind(2,email);s.bind(3,digest);s.done();return sqlite3_changes(db)==1;
+                 "WHERE account_email.verified=0;");s.bind(1,user);s.bind(2,email);s.bind(3,digest);s.bind(4,email);s.done();return sqlite3_changes(db)==1;
 }
 std::optional<std::string> Database::verifyEmail(const std::string& digest) {
   Statement s(db,"UPDATE account_email AS e SET verified=1,verify_digest=NULL,verify_expires=NULL "
