@@ -201,7 +201,8 @@ with socket.socket() as sock:
     port = sock.getsockname()[1]
 with tempfile.TemporaryDirectory() as tmp:
     db = str(Path(tmp) / "duplicate-email.db")
-    env = dict(os.environ, FRONTEND_ORIGIN=ORIGIN, AUTH_INSECURE_LOCAL_DEV="1",
+    mail_origin = "https://frontend.example"
+    env = dict(os.environ, FRONTEND_ORIGIN=mail_origin, AUTH_INSECURE_LOCAL_DEV="0",
                AUTH_CROSS_SITE="0", DB_PATH=db, PORT=str(port),
                GMAIL_SENDER="fixture@example.invalid", GMAIL_CLIENT_ID="fixture-client",
                GMAIL_CLIENT_SECRET="fixture-only", GMAIL_REFRESH_TOKEN="fixture-only",
@@ -221,7 +222,7 @@ with tempfile.TemporaryDirectory() as tmp:
                 time.sleep(.1)
         else:
             raise AssertionError("Server didn't start")
-        _, config = expect(200, "GET", "/auth/config")
+        _, config = expect(200, "GET", "/auth/config", origin=mail_origin)
         assert json.loads(config)["emailAvailable"] is True
         with sqlite3.connect(db) as conn:
             conn.execute("INSERT INTO users(name,password_hash) VALUES(?,?)", ("email-owner", "fixture"))
@@ -229,7 +230,7 @@ with tempfile.TemporaryDirectory() as tmp:
                          ("email-owner", "owner@example.invalid"))
         for address in ("owner@example.invalid", "OWNER@EXAMPLE.INVALID"):
             _, raw = expect(409, "POST", "/register",
-                             {"username": "duplicate", "password": PASS, "email": address})
+                             {"username": "duplicate", "password": PASS, "email": address}, origin=mail_origin)
             result = json.loads(raw)
             assert "email address is already registered" in result["error"]
             assert "mailReceipt" not in result and "mailStatus" not in result
