@@ -1,6 +1,7 @@
 #include "Database.h"
 #include "../security/Auth.h"
 
+#include <algorithm>
 #include <stdexcept>
 #include <utility>
 
@@ -109,6 +110,8 @@ void Database::migrate() {
        "PRIMARY KEY(message_id,user), FOREIGN KEY(message_id) REFERENCES messages(id) ON DELETE CASCADE);");
   exec("CREATE INDEX IF NOT EXISTS messages_sender ON messages(sender);");
   exec("CREATE INDEX IF NOT EXISTS messages_receiver ON messages(receiver);");
+  exec("CREATE INDEX IF NOT EXISTS messages_unread ON messages(receiver,sender) WHERE status!='seen' AND coalesce(is_deleted,0)=0;");
+  exec("CREATE INDEX IF NOT EXISTS messages_conversation ON messages(sender,receiver,coalesce(timestamp,'') DESC,id DESC);");
   exec("CREATE TABLE IF NOT EXISTS security_audit (id INTEGER PRIMARY KEY AUTOINCREMENT,"
        "event_id TEXT NOT NULL UNIQUE, occurred_at TEXT NOT NULL, event TEXT NOT NULL,"
        "outcome TEXT NOT NULL, actor TEXT);");
@@ -316,6 +319,54 @@ std::vector<std::vector<std::string>> Database::getMessages(const std::string& a
   }
   return rows;
 }
+Database::MessagePage Database::getMessagePage(const std::string& actor,const std::string& peer,
+    const std::string& beforeTime,const std::string& beforeId,int limit) {
+  // Bound both directional index scans before merging. The stable composite
+  // key remains valid even if the cursor row is subsequently hidden/deleted.
+  if(limit<1 || limit>HistoryPageSize)throw std::invalid_argument("Invalid history limit");
+  const char* first="SELECT id,sender,receiver,content,timestamp,status,deleted_for,is_deleted FROM messages m "
+                    "WHERE sender=?1 AND receiver=?2 "
+                    "AND NOT EXISTS(SELECT 1 FROM hidden_messages h WHERE h.message_id=m.id AND h.user=?3) "
+                    "AND instr(','||coalesce(deleted_for,'')||',', ','||?3||',')=0 "
+                    "ORDER BY coalesce(timestamp,'') DESC,id DESC LIMIT ?4;";
+  const char* older="SELECT id,sender,receiver,content,timestamp,status,deleted_for,is_deleted FROM messages m "
+                    "WHERE sender=?1 AND receiver=?2 "
+                    "AND NOT EXISTS(SELECT 1 FROM hidden_messages h WHERE h.message_id=m.id AND h.user=?3) "
+                    "AND instr(','||coalesce(deleted_for,'')||',', ','||?3||',')=0 "
+                    "AND (coalesce(timestamp,''),id)<(?5,?6) "
+                    "ORDER BY coalesce(timestamp,'') DESC,id DESC LIMIT ?4;";
+  MessagePage page;
+  auto direction=[&](const std::string& sender,const std::string& receiver) {
+    Statement s(db,beforeId.empty()?first:older);
+    s.bind(1,sender);s.bind(2,receiver);s.bind(3,actor);s.bindInt(4,limit+1);
+    if(!beforeId.empty()){s.bind(5,beforeTime);s.bind(6,beforeId);}
+    while(s.row()) {
+      std::vector<std::string> row;
+      for(int i=0;i<8;++i)row.push_back(s.text(i));
+      page.rows.push_back(std::move(row));
+    }
+  };
+  direction(actor,peer);direction(peer,actor);
+  std::sort(page.rows.begin(),page.rows.end(),[](const auto& a,const auto& b){
+    return a[4]!=b[4]?a[4]>b[4]:a[0]>b[0];
+  });
+  page.hasMore=page.rows.size()>static_cast<size_t>(limit);
+  if(page.hasMore)page.rows.resize(limit);
+  std::reverse(page.rows.begin(),page.rows.end());
+  return page;
+}
+int Database::unreadCount(const std::string& actor,const std::string& peer) {
+  Statement s(db,"SELECT count(*) FROM messages m WHERE receiver=?1 AND sender=?2 AND status!='seen' "
+                 "AND coalesce(is_deleted,0)=0 "
+                 "AND NOT EXISTS(SELECT 1 FROM hidden_messages h WHERE h.message_id=m.id AND h.user=?1) "
+                 "AND instr(','||coalesce(deleted_for,'')||',', ','||?1||',')=0;");
+  s.bind(1,actor);s.bind(2,peer);
+  return s.row()?static_cast<int>(s.integer(0)):0;
+}
+bool Database::markPageDelivered(const std::string& id,const std::string& recipient) {
+  Statement s(db,"UPDATE messages SET status='delivered' WHERE id=? AND receiver=? AND status='sent';");
+  s.bind(1,id);s.bind(2,recipient);s.done();return sqlite3_changes(db)==1;
+}
 std::optional<std::string> Database::messagePeer(const std::string& id, const std::string& actor) {
   Statement s(db, "SELECT sender,receiver FROM messages WHERE id=? AND (sender=? OR receiver=?);");
   s.bind(1,id); s.bind(2,actor); s.bind(3,actor);
@@ -359,3 +410,4 @@ void Database::setActiveChat(const std::string& actor, const std::string& peer) 
                   "ON CONFLICT(user) DO UPDATE SET active_chat=excluded.active_chat;");
   s.bind(1,actor); s.bind(2,peer); s.done();
 }
+

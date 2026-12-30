@@ -58,6 +58,17 @@ public:
   bool insertMessage(const std::string& id, const std::string& sender,
                      const std::string& receiver, const std::string& content);
   std::vector<std::vector<std::string>> getMessages(const std::string& actor);
+  struct MessagePage {
+    std::vector<std::vector<std::string>> rows;
+    bool hasMore = false;
+  };
+  static constexpr int HistoryPageSize = 50;
+  // Cursor refers to the oldest row of the previous page, even if later hidden.
+  MessagePage getMessagePage(const std::string& actor, const std::string& peer,
+      const std::string& beforeTime = "", const std::string& beforeId = "", int limit = HistoryPageSize);
+  int unreadCount(const std::string& actor, const std::string& peer);
+  bool markPageDelivered(const std::string& id, const std::string& recipient);
+
   std::optional<std::string> messagePeer(const std::string& id, const std::string& actor);
   bool markSeen(const std::string& id, const std::string& actor);
   void markAllSeen(const std::string& actor, const std::string& peer);
@@ -68,3 +79,4 @@ public:
   bool deleteForEveryone(const std::string& id, const std::string& actor);
   void setActiveChat(const std::string& actor, const std::string& peer);
 };
+

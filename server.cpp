@@ -146,6 +146,7 @@ using Socket = crow::websocket::connection;
 class ChatSockets {
   auth::Sessions& sessions;
   unordered_map<Socket*, auth::Session> sockets;
+  unordered_set<Socket*> pagedSockets;
   bool live(const auth::Session& s) { return sessions.lookupKey(s.key).has_value(); }
 public:
   explicit ChatSockets(auth::Sessions& store): sessions(store) {}
@@ -170,6 +171,7 @@ public:
     auto it = sockets.find(&socket);
     if (it == sockets.end()) return;
     string user = it->second.user;
+    pagedSockets.erase(&socket);
     sockets.erase(it);
     if (!online(user)) presence(user,"offline");
   }
@@ -178,11 +180,12 @@ public:
     for (auto& [socket,s] : sockets) if (!live(s)) dead.push_back(socket);
     for (auto* socket : dead) { disconnect(*socket); socket->close("Session ended",1008); }
   }
-  bool add(Socket& socket, const auth::Session& session) {
+  bool add(Socket& socket, const auth::Session& session, bool paged) {
     prune();
     if (!live(session)) { socket.close("Session ended",1008); return false; }
     bool wasOnline = online(session.user);
     sockets.emplace(&socket,session);
+    if(paged)pagedSockets.insert(&socket);
     unordered_set<string> users;
     for (auto& [conn,s] : sockets) if (live(s)) users.insert(s.user);
     crow::json::wvalue::list list;
@@ -198,6 +201,20 @@ public:
       disconnect(socket); socket.close("Session ended",1008); return nullopt;
     }
     return it->second.user;
+  }
+  bool paged(Socket& socket) const { return pagedSockets.count(&socket)!=0; }
+  bool hasPaged(const string& user) {
+    for(auto* socket:pagedSockets) {
+      auto it=sockets.find(socket);
+      if(it!=sockets.end() && it->second.user==user && live(it->second))return true;
+    }
+    return false;
+  }
+  void sendPaged(const string& user,const crow::json::wvalue& msg) {
+    for(auto* socket:pagedSockets) {
+      auto it=sockets.find(socket);
+      if(it!=sockets.end() && it->second.user==user && live(it->second))socket->send_text(msg.dump());
+    }
   }
   bool send(const string& user, const crow::json::wvalue& msg) {
     bool sent = false;
@@ -221,16 +238,33 @@ crow::json::wvalue::list chatUsers(Database& db) {
   for(const auto& user:db.getUsers())list.emplace_back(user);
   return list;
 }
-crow::json::wvalue::list chatMessages(Database& db,const string& actor) {
+crow::json::wvalue chatRow(const vector<string>& row) {
+  crow::json::wvalue obj;
+  obj["id"]=row[0];obj["sender"]=row[1];obj["receiver"]=row[2];
+  obj["text"]=row[3];obj["time"]=row[4];obj["status"]=row[5];
+  obj["deleted"]=row[7]=="1";
+  return obj;
+}
+crow::json::wvalue::list chatRows(const vector<vector<string>>& rows) {
   crow::json::wvalue::list list;
-  for(const auto& row:db.getMessages(actor)) {
-    crow::json::wvalue obj;
-    obj["id"]=row[0];obj["sender"]=row[1];obj["receiver"]=row[2];
-    obj["text"]=row[3];obj["time"]=row[4];obj["status"]=row[5];
-    obj["deleted"]=row[7]=="1";
-    list.emplace_back(std::move(obj));
-  }
+  for(const auto& row:rows)list.emplace_back(chatRow(row));
   return list;
+}
+crow::json::wvalue::list chatMessages(Database& db,const string& actor) {
+  return chatRows(db.getMessages(actor));
+}
+crow::json::wvalue pageCursor(const Database::MessagePage& page) {
+  crow::json::wvalue cursor;
+  if(page.hasMore && !page.rows.empty()) {
+    cursor["time"]=page.rows.front()[4];cursor["id"]=page.rows.front()[0];
+  }
+  return cursor;
+}
+crow::json::wvalue chatSummary(Database& db,const string& actor,const string& peer,const Database::MessagePage& page) {
+  crow::json::wvalue summary;
+  summary["peer"]=peer;summary["unread"]=db.unreadCount(actor,peer);
+  if(!page.rows.empty())summary["last"]=chatRow(page.rows.back());
+  return summary;
 }
 string timestamp() {
   time_t now = time(nullptr);
@@ -305,6 +339,20 @@ int main() {
       if(!db.setEmailVerification(user,email,auth::tokenDigest(token)))return nullopt;
       return mail.enqueue(email,cfg.origin+"/#verify-email="+token,auth::MailKind::Verify);
     };
+    auto notifySummary = [&](const string& actor,const string& peer) {
+      if(!sockets.hasPaged(actor))return;
+      auto page=db.getMessagePage(actor,peer,"","",1);
+      auto summary=chatSummary(db,actor,peer,page);
+      summary["type"]="chat_summary";
+      sockets.sendPaged(actor,summary);
+    };
+    auto deliverRows = [&](const string& actor,const vector<vector<string>>& rows) {
+      for(const auto& row:rows) {
+        if(row[2]!=actor || row[5]!="sent" || !db.markPageDelivered(row[0],actor))continue;
+        crow::json::wvalue receipt;receipt["type"]="delivered";receipt["id"]=row[0];
+        sockets.send(row[1],receipt);sockets.send(actor,receipt);
+      }
+    };
     auto sendMessage = [&](const string& actor, const string& receiver, const string& text) {
       string id = auth::randomHex();
       if (!db.insertMessage(id,actor,receiver,text)) throw BadRequest("Invalid recipient or message");
@@ -315,6 +363,7 @@ int main() {
         msg["status"] = "delivered";
         sockets.send(receiver,msg); sockets.send(actor,msg);
       }
+      notifySummary(actor,receiver);notifySummary(receiver,actor);
       return id;
     };
 
@@ -392,7 +441,7 @@ int main() {
       sockets.prune();
       crow::response res(204); res.set_header("Set-Cookie",sessionCookie(cfg,"",true)); return res;
     }));
-    CROW_ROUTE(app,"/auth/config")([&] {crow::json::wvalue result;result["emailAvailable"]=gmail.available();result["minPasswordLength"]=static_cast<int>(auth::MinPasswordLength);result["mailReceipts"]=true;return crow::response(200,result);});
+    CROW_ROUTE(app,"/auth/config")([&] {crow::json::wvalue result;result["emailAvailable"]=gmail.available();result["minPasswordLength"]=static_cast<int>(auth::MinPasswordLength);result["mailReceipts"]=true;result["pagedHistory"]=true;return crow::response(200,result);});
     CROW_ROUTE(app,"/email/resend").methods(crow::HTTPMethod::Post)(safe([&](const crow::request& req) {
       if(!gmail.available())return error(503,"Email delivery unavailable");
       if(!limiter.allow("email-resend-ip:"+req.remote_ip_address,5))return error(429,"Try again later");
@@ -583,6 +632,7 @@ int main() {
       crow::json::wvalue body; body["online"]=sockets.online(peer); return crow::response(body);
     }));
 
+    struct ChatUpgrade { auth::Session session; bool paged; };
     CROW_WEBSOCKET_ROUTE(app,"/ws").max_payload(16384)
       .onaccept([&](const crow::request& req, optional<crow::response>& rejection, void** userdata) {
         // Upgrade may bypass HTTP middleware: independently check origin and session.
@@ -590,13 +640,14 @@ int main() {
         auto s=sessionFor(req);
         if (!s) { auditEvent(db,"websocket_upgrade","denied"); rejection=error(401,"Authentication required"); return; }
         if (!sockets.accepts(s->user)) { auditEvent(db,"websocket_upgrade","rate_limited",s->user); rejection=error(429,"Connection limit reached"); return; }
-        *userdata=new auth::Session(*s);
+        const char* history=req.url_params.get("history");
+        *userdata=new ChatUpgrade{*s,history && string(history)=="paged"};
       })
       .onopen([&](Socket& socket) {
-        unique_ptr<auth::Session> s(static_cast<auth::Session*>(socket.userdata()));
+        unique_ptr<ChatUpgrade> s(static_cast<ChatUpgrade*>(socket.userdata()));
         socket.userdata(nullptr);
         if (!s) { socket.close("Authentication required",1008); return; }
-        if(!sockets.add(socket,*s))return;
+        if(!sockets.add(socket,s->session,s->paged))return;
         try {
           // Queue an authoritative snapshot before any subsequent live events.
           // Like ordinary delivery receipts, "delivered" means dispatched to
@@ -604,12 +655,32 @@ int main() {
           crow::json::wvalue snapshot;
           snapshot["type"]="chat_snapshot";
           snapshot["users"]=chatUsers(db);
-          snapshot["messages"]=chatMessages(db,s->user);
-          socket.send_text(snapshot.dump());
-          auto delivered=db.markPendingDelivered(s->user);
-          for(const auto& [id,sender]:delivered) {
-            crow::json::wvalue receipt;receipt["type"]="delivered";receipt["id"]=id;
-            sockets.send(sender,receipt);sockets.send(s->user,receipt);
+          const auto& actor=s->session.user;
+          if(s->paged) {
+            snapshot["pagedHistory"]=true;
+            crow::json::wvalue::list metadata;
+            vector<vector<string>> rows;
+            for(const auto& peer:db.getUsers()) {
+              if(peer==actor)continue;
+              auto page=db.getMessagePage(actor,peer);
+              if(page.rows.empty())continue;
+              auto summary=chatSummary(db,actor,peer,page);
+              summary["before"]=pageCursor(page);
+              metadata.emplace_back(std::move(summary));
+              for(auto& row:page.rows)rows.emplace_back(std::move(row));
+            }
+            snapshot["conversations"]=std::move(metadata);
+            snapshot["messages"]=chatRows(rows);
+            socket.send_text(snapshot.dump());
+            deliverRows(actor,rows);
+          } else {
+            snapshot["messages"]=chatMessages(db,actor);
+            socket.send_text(snapshot.dump());
+            auto delivered=db.markPendingDelivered(actor);
+            for(const auto& [id,sender]:delivered) {
+              crow::json::wvalue receipt;receipt["type"]="delivered";receipt["id"]=id;
+              sockets.send(sender,receipt);sockets.send(actor,receipt);
+            }
           }
         } catch(const exception&) {
           cerr<<"Chat snapshot failed\n";
@@ -630,6 +701,20 @@ int main() {
           if (type=="message") {
             if (!limiter.allow("send:"+*actor,120)) throw BadRequest("Too many messages");
             sendMessage(*actor,field(body,"receiver"),field(body,"text",4096));
+          } else if (type=="history_page") {
+            if(!sockets.paged(socket) || !limiter.allow("history:"+*actor,60))throw BadRequest("History unavailable");
+            auto peer=field(body,"peer",128), beforeId=field(body,"beforeId",128);
+            if(peer==*actor || !db.userExists(peer))throw BadRequest("Invalid chat");
+            if(!body.has("beforeTime") || body["beforeTime"].t()!=crow::json::type::String)throw BadRequest("Invalid cursor");
+            string beforeTime=body["beforeTime"].s();
+            if(beforeTime.size()>64 || beforeTime.find('\0')!=string::npos)throw BadRequest("Invalid cursor");
+            auto page=db.getMessagePage(*actor,peer,beforeTime,beforeId);
+            crow::json::wvalue response;
+            response["type"]="history_page";response["peer"]=peer;
+            response["beforeTime"]=beforeTime;response["beforeId"]=beforeId;
+            response["before"]=pageCursor(page);response["messages"]=chatRows(page.rows);
+            socket.send_text(response.dump());
+            deliverRows(*actor,page.rows);
           } else if (type=="typing") {
             auto peer=field(body,"receiver"); if (!db.userExists(peer) || peer==*actor) return;
             crow::json::wvalue msg; msg["type"]="typing"; msg["sender"]=*actor; msg["receiver"]=peer;
@@ -639,6 +724,7 @@ int main() {
             if (peer && db.markSeen(id,*actor)) {
               crow::json::wvalue msg; msg["type"]="seen"; msg["id"]=id;
               sockets.send(*peer,msg); sockets.send(*actor,msg);
+              notifySummary(*actor,*peer);
             }
           } else if (type=="seen_all") {
             auto peer=field(body,"receiver");
@@ -646,16 +732,20 @@ int main() {
             db.markAllSeen(*actor,peer);
             crow::json::wvalue msg; msg["type"]="seen_all"; msg["sender"]=*actor; msg["receiver"]=peer;
             sockets.send(peer,msg); sockets.send(*actor,msg);
+            notifySummary(*actor,peer);
           } else if (type=="delete_for_me") {
             auto id=field(body,"id",128);
-            if (!db.deleteForMe(id,*actor)) throw BadRequest("Message unavailable");
+            auto peer=db.messagePeer(id,*actor);
+            if (!peer || !db.deleteForMe(id,*actor)) throw BadRequest("Message unavailable");
             crow::json::wvalue msg; msg["type"]="delete_for_me"; msg["id"]=id; msg["user"]=*actor;
             sockets.send(*actor,msg);
+            notifySummary(*actor,*peer);
           } else if (type=="delete_for_everyone") {
             auto id=field(body,"id",128); auto peer=db.messagePeer(id,*actor);
             if (!peer || !db.deleteForEveryone(id,*actor)) throw BadRequest("Message unavailable");
             crow::json::wvalue msg; msg["type"]="delete"; msg["id"]=id;
             sockets.send(*actor,msg); sockets.send(*peer,msg);
+            notifySummary(*actor,*peer);notifySummary(*peer,*actor);
           } else if (type!="join") { // old clients may send join, but it never changes identity.
             throw BadRequest("Unsupported event");
           }
@@ -674,3 +764,4 @@ int main() {
     return 1;
   }
 }
+
