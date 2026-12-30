@@ -72,6 +72,39 @@ int main() {
     assert(db.setEmailVerification("pending","pending@example.invalid",verify));
     assert(!db.verifyEmail(auth::randomHex()) && db.verifyEmail(verify) && !db.verifyEmail(verify));
     assert(db.emailVerified("pending") && db.validateUser("pending",a));
+    using Result=Database::RegistrationResult;
+    assert(db.verifiedEmailInUse("pending@example.invalid"));
+    assert(db.tryRegisterUser("duplicate",a,"pending@example.invalid")==Result::EmailUnavailable);
+    assert(!db.validateUser("duplicate",a,true) && !db.recoveryEmail("duplicate"));
+    // Do not reserve an address just because someone requested verification.
+    const std::string gmail="synthetic.test@gmail.com";
+    assert(db.tryRegisterUser("pending-first",a,gmail)==Result::Created);
+    auto firstVerify=auth::tokenDigest(auth::randomHex());
+    assert(db.setEmailVerification("pending-first",gmail,firstVerify));
+    assert(!db.verifiedEmailInUse(gmail));
+    assert(db.tryRegisterUser("real-owner",a,gmail)==Result::Created);
+    auto ownerVerify=auth::tokenDigest(auth::randomHex());
+    assert(db.setEmailVerification("real-owner",gmail,ownerVerify) && db.verifyEmail(ownerVerify)=="real-owner");
+    assert(!db.verifyEmail(firstVerify));
+    assert(!db.setEmailVerification("pending-first",gmail,auth::tokenDigest(auth::randomHex())));
+    assert(db.tryRegisterUser("duplicate",a,gmail)==Result::EmailUnavailable);
+    assert(!db.validateUser("duplicate",a,true) && !db.recoveryEmail("duplicate"));
+    // Exact address uniqueness does not merge Gmail plus and dotted aliases.
+    for(const auto& pair:std::vector<std::pair<std::string,std::string>>{
+        {"plus-alias","synthetic.test+alias@gmail.com"},{"dot-alias","synthetictest@gmail.com"}}) {
+      assert(db.tryRegisterUser(pair.first,a,pair.second)==Result::Created);
+      auto aliasVerify=auth::tokenDigest(auth::randomHex());
+      assert(db.setEmailVerification(pair.first,pair.second,aliasVerify) && db.verifyEmail(aliasVerify)==pair.first);
+      assert(db.verifiedEmailInUse(pair.second));
+    }
+    // A blocked pending account can choose a different address to finish signup.
+    auto corrected=auth::tokenDigest(auth::randomHex());
+    assert(db.setEmailVerification("pending-first","corrected@example.invalid",corrected));
+    assert(db.verifyEmail(corrected)=="pending-first");
+    db.deleteAccount("real-owner");
+    assert(!db.verifiedEmailInUse(gmail));
+    assert(db.tryRegisterUser("duplicate",a,gmail)==Result::Created);
+    db.deleteAccount("duplicate");
     auto recovery=auth::tokenDigest(auth::randomHex());assert(db.setRecovery("pending",recovery));
     assert(db.enableMfa("pending",cipher.encrypt(rfcSeed,"pending"),1));
     assert(!db.consumeMfa("pending",1) && db.consumeMfa("pending",2));

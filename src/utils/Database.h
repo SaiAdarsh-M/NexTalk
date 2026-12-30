@@ -25,7 +25,11 @@ public:
   void audit(const std::string& event, const std::string& outcome,
              const std::string& verifiedActor = "");
   bool healthy();
+  enum class RegistrationResult { Created, InvalidInput, UsernameUnavailable, EmailUnavailable };
+  RegistrationResult tryRegisterUser(const std::string& user, const std::string& password, const std::string& email = "");
   bool registerUser(const std::string& user, const std::string& password, const std::string& email = "");
+  // Match the exact normalized address, not the mailbox's provider-specific aliases.
+  bool verifiedEmailInUse(const std::string& email);
   bool validateUser(const std::string& user, const std::string& password, bool allowPending = false);
   bool emailVerified(const std::string& user);
   bool emailPendingRequired(const std::string& user);

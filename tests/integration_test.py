@@ -193,3 +193,52 @@ with tempfile.TemporaryDirectory() as tmp:
     finally:
         process.terminate()
         process.wait(timeout=10)
+
+# Mail-enabled duplicate-address rejection without real OAuth credentials or
+# outbound email. Block any unexpected HTTPS requests with a loopback proxy.
+with socket.socket() as sock:
+    sock.bind(("127.0.0.1", 0))
+    port = sock.getsockname()[1]
+with tempfile.TemporaryDirectory() as tmp:
+    db = str(Path(tmp) / "duplicate-email.db")
+    mail_origin = "https://frontend.example"
+    env = dict(os.environ, FRONTEND_ORIGIN=mail_origin, AUTH_INSECURE_LOCAL_DEV="0",
+               AUTH_CROSS_SITE="0", DB_PATH=db, PORT=str(port),
+               GMAIL_SENDER="fixture@example.invalid", GMAIL_CLIENT_ID="fixture-client",
+               GMAIL_CLIENT_SECRET="fixture-only", GMAIL_REFRESH_TOKEN="fixture-only",
+               HTTPS_PROXY="http://127.0.0.1:1", https_proxy="http://127.0.0.1:1",
+               ALL_PROXY="http://127.0.0.1:1", all_proxy="http://127.0.0.1:1",
+               NO_PROXY="", no_proxy="")
+    process = subprocess.Popen([os.environ.get("NEXTALK_SERVER", "./server")], env=env,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+    try:
+        for _ in range(80):
+            if process.poll() is not None:
+                raise RuntimeError(process.stderr.read().decode())
+            try:
+                expect(200, "GET", "/healthz", origin=None)
+                break
+            except OSError:
+                time.sleep(.1)
+        else:
+            raise AssertionError("Server didn't start")
+        _, config = expect(200, "GET", "/auth/config", origin=mail_origin)
+        assert json.loads(config)["emailAvailable"] is True
+        with sqlite3.connect(db) as conn:
+            conn.execute("INSERT INTO users(name,password_hash) VALUES(?,?)", ("email-owner", "fixture"))
+            conn.execute("INSERT INTO account_email(user,address,verified,required) VALUES(?,?,1,1)",
+                         ("email-owner", "owner@example.invalid"))
+        for address in ("owner@example.invalid", "OWNER@EXAMPLE.INVALID"):
+            _, raw = expect(409, "POST", "/register",
+                             {"username": "duplicate", "password": PASS, "email": address}, origin=mail_origin)
+            result = json.loads(raw)
+            assert "email address is already registered" in result["error"]
+            assert "mailReceipt" not in result and "mailStatus" not in result
+        with sqlite3.connect(db) as conn:
+            assert conn.execute("SELECT name FROM users WHERE name='duplicate'").fetchone() is None
+            assert conn.execute("SELECT user FROM account_email WHERE user='duplicate'").fetchone() is None
+            assert conn.execute("SELECT verified,verify_digest FROM account_email WHERE user='email-owner'").fetchone() == (1, None)
+        print("PASS: verified email duplicates rejected before account creation or email enqueue")
+    finally:
+        process.terminate()
+        process.wait(timeout=10)
