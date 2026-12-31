@@ -202,3 +202,10 @@ Paged reconnects replace local pages with a fresh bounded snapshot; older pages 
 
 `tests/chat_flow_test.py` runs against temporary SQLite storage with synthetic users and no live mail. It covers multi-tab presence, typing, online and offline delivery, read receipts, message privacy, private/global deletion, and verified-account announcements. Large histories still need pagination/bounded synchronization before scaling to high-volume production use.
 
+
+
+### Replies and edits
+
+Clients can pass an optional `replyTo` message ID to authenticated `POST /send` or the WebSocket `message` event. The target must be a visible, non-deleted message in the same conversation. Replies store a reference only; each viewer receives a current, at-most-160-character quote only if the parent is still visible to them. A missing/hidden/deleted parent has no quote content.
+
+`POST /messages/edit` accepts `{ "id": "...", "text": "..." }` and returns 204 on success. Only the authenticated original sender can modify a visible, non-deleted message. The 4096-byte text limit applies, and blank edits are rejected. The original ID, timestamp, read/delivery status and reply reference remain unchanged. The backend broadcasts `message_edited` to viewers who can see the edited message, and refreshes summaries. Edits use last accepted write; there is no edit history or time limit. Additive SQLite migrations introduce nullable reply and edit fields without deleting rows. Free Render storage remains ephemeral. The snapshot's `messageActions` flag enables editing/reply UI on compatible clients.

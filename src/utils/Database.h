@@ -56,7 +56,9 @@ public:
 
   // The actor is always supplied by the server's authenticated session.
   bool insertMessage(const std::string& id, const std::string& sender,
-                     const std::string& receiver, const std::string& content);
+                     const std::string& receiver, const std::string& content, const std::string& replyTo = "");
+  bool editMessage(const std::string& id, const std::string& actor, const std::string& content);
+  std::optional<std::vector<std::string>> visibleMessage(const std::string& actor, const std::string& id);
   std::vector<std::vector<std::string>> getMessages(const std::string& actor);
   struct MessagePage {
     std::vector<std::vector<std::string>> rows;
@@ -79,4 +81,5 @@ public:
   bool deleteForEveryone(const std::string& id, const std::string& actor);
   void setActiveChat(const std::string& actor, const std::string& peer);
 };
+
 

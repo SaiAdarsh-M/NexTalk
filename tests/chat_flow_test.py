@@ -205,8 +205,54 @@ with tempfile.TemporaryDirectory() as tmp:
                 assert any(m["text"] == "live during pagination" for m in fresh["messages"])
                 assert next(x for x in fresh["conversations"] if x["peer"] == "carol")["unread"] == 122
             print("PASS bounded history, stable cursors, exact unread, dispatch receipts, privacy and reconnect", flush=True)
+            # Reply to a parent outside the latest page and reject unrelated or
+            # invisible parents. Both viewers have independent visibility.
+            with ws(alice, paged=True) as reply_alice, ws(carol, paged=True) as reply_carol:
+                assert until(reply_alice, "chat_snapshot")["messageActions"] is True
+                until(reply_carol, "chat_snapshot")
+                request("POST", "/send", {"receiver":"bob","text":"wrong chat","replyTo":"page-000"}, alice, 400)
+                request("POST", "/send", {"receiver":"carol","text":"hidden","replyTo":"page-011"}, alice, 400)
+                request("POST", "/send", {"receiver":"carol","text":"deleted","replyTo":"page-010"}, alice, 400)
+                request("POST", "/send", {"receiver":"carol","text":"missing","replyTo":"missing"}, alice, 400)
+                _, created = request("POST", "/send", {"receiver":"carol","text":"quoted old message","replyTo":"page-000"}, alice, 201)
+                rid=created["id"]
+                reply=until(reply_carol,"message",lambda m:m["id"]==rid)
+                assert reply["replyTo"]=="page-000" and reply["reply"]=={"sender":"carol","text":"history 0"}
+                assert by_id(alice,rid)["reply"]["text"]=="history 0"
+                parent=by_id(carol,"page-000")
+                request("POST","/messages/edit",{"id":"page-000","text":"unauthorized"},alice,400)
+                request("POST","/messages/edit",{"id":"page-000","text":"unauthorized"},bob,400)
+                request("POST","/messages/edit",{"id":"page-000","text":"unauthenticated"},expected=401)
+                request("POST","/messages/edit",{"id":"page-010","text":"deleted"},carol,400)
+                request("POST","/messages/edit",{"id":"page-000","text":"   "},carol,400)
+                request("POST","/messages/edit",{"id":"page-000","text":"updated parent"},carol,204)
+                update=until(reply_alice,"message_edited",lambda m:m["id"]=="page-000")
+                assert update["text"]=="updated parent" and update["editedAt"]
+                edited=by_id(carol,"page-000")
+                assert edited["time"]==parent["time"] and edited["status"]==parent["status"]
+                assert by_id(alice,rid)["reply"]["text"]=="updated parent"
+                send(reply_alice,type="delete_for_me",id="page-000")
+                until(reply_alice,"delete_for_me",lambda m:m["id"]=="page-000")
+                assert not by_id(alice,rid).get("reply")
+                assert by_id(carol,rid)["reply"]["text"]=="updated parent"
+                # Carol can still reply, but Alice cannot receive hidden parent text.
+                send(reply_carol,type="message",receiver="alice",text="different projections",replyTo="page-000")
+                hidden=until(reply_alice,"message",lambda m:m["text"]=="different projections")
+                assert hidden["replyTo"]=="page-000" and not hidden.get("reply")
+                assert by_id(carol,hidden["id"])["reply"]["text"]=="updated parent"
+                send(reply_carol,type="delete_for_everyone",id="page-000")
+                until(reply_alice,"delete",lambda m:m["id"]=="page-000")
+                assert not by_id(carol,rid).get("reply")
+                request("POST","/messages/edit",{"id":"page-000","text":"restore"},carol,400)
+            with ws(alice,paged=True) as fresh:
+                final=until(fresh,"chat_snapshot")
+                assert any(m["id"]==rid and not m.get("reply") for m in final["messages"])
+                assert not any(m["id"]=="page-000" for m in final["messages"])
+            print("PASS private reply projections, sender-only edits, pagination and reconnect",flush=True)
+
 
     finally:
         proc.terminate()
         proc.wait(timeout=10)
+
 
