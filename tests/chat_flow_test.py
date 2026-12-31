@@ -38,8 +38,9 @@ def login(name):
     header, _ = request("POST", "/login", {"username": name, "password": PASSWORD})
     return header.split(";", 1)[0]
 
-def ws(cookie):
-    return connect(f"ws://127.0.0.1:{port}/ws", origin=ORIGIN,
+def ws(cookie, paged=False):
+    mode = "?history=paged" if paged else ""
+    return connect(f"ws://127.0.0.1:{port}/ws{mode}", origin=ORIGIN,
                    additional_headers={"Cookie": cookie}, proxy=None, open_timeout=5, close_timeout=2)
 
 def send(conn, **event):
@@ -152,6 +153,106 @@ with tempfile.TemporaryDirectory() as tmp:
             assert "pending" in request("GET", "/users", cookie=alice)[1]
             request("POST", "/email/verify", {"token": token}, expected=400)
             print("PASS verified registration appears for already-connected users", flush=True)
+            # Same-timestamp IDs stress deterministic keyset boundaries. Use
+            # synthetic rows only, including hidden and globally deleted rows.
+            with sqlite3.connect(db) as conn:
+                conn.executemany(
+                    "INSERT INTO messages(id,sender,receiver,content,timestamp,status,deleted_for,is_deleted) VALUES(?,?,?,?,?,?,?,?)",
+                    [(f"page-{i:03}", "carol", "alice", "This message was deleted" if i == 10 else f"history {i}",
+                      "2020-01-01T00:00:00.000Z", "sent", "", int(i == 10)) for i in range(125)])
+                conn.execute("INSERT INTO hidden_messages(message_id,user) VALUES('page-011','alice')")
+            with ws(alice, paged=True) as paged:
+                snapshot = until(paged, "chat_snapshot")
+                assert snapshot["pagedHistory"] is True
+                summary = next(x for x in snapshot["conversations"] if x["peer"] == "carol")
+                page = [m for m in snapshot["messages"] if m["sender"] == "carol"]
+                assert [m["id"] for m in page] == [f"page-{i:03}" for i in range(75,125)]
+                assert summary["unread"] == 123
+                assert summary["before"]["id"] == "page-075"
+                until(paged, "delivered", lambda m: m["id"] == "page-124")
+                assert by_id(alice, "page-124")["status"] == "delivered"
+                assert by_id(alice, "page-000")["status"] == "sent"
+                # Deleting the cursor row does not shift or invalidate the page.
+                send(paged, type="delete_for_me", id="page-075")
+                until(paged, "delete_for_me", lambda m: m["id"] == "page-075")
+                assert until(paged, "chat_summary", lambda m: m["peer"] == "carol")["unread"] == 122
+                send(c, type="message", receiver="alice", text="live during pagination")
+                until(paged, "message", lambda m: m["text"] == "live during pagination")
+                assert until(paged, "chat_summary", lambda m: m["peer"] == "carol")["unread"] == 123
+                cursor = summary["before"]
+                send(paged, type="history_page", peer="carol", beforeTime=cursor["time"], beforeId=cursor["id"])
+                older = until(paged, "history_page")
+                assert [m["id"] for m in older["messages"]] == [f"page-{i:03}" for i in range(25,75)]
+                cursor = older["before"]
+                send(paged, type="history_page", peer="carol", beforeTime=cursor["time"], beforeId=cursor["id"])
+                last = until(paged, "history_page")
+                assert [m["id"] for m in last["messages"]] == [f"page-{i:03}" for i in range(25) if i != 11]
+                assert next(m for m in last["messages"] if m["id"] == "page-010")["deleted"] is True
+                assert last["before"] is None
+                until(paged, "delivered", lambda m: m["id"] == "page-000")
+                assert by_id(alice, "page-000")["status"] == "delivered"
+                send(paged, type="seen", id="page-000")
+                until(paged, "seen", lambda m: m["id"] == "page-000")
+                assert until(paged, "chat_summary", lambda m: m["peer"] == "carol")["unread"] == 122
+            with ws(bob, paged=True) as private:
+                until(private, "chat_snapshot")
+                send(private, type="history_page", peer="carol", actor="alice",
+                     beforeTime="2020-01-02T00:00:00Z", beforeId="zzz")
+                assert until(private, "history_page")["messages"] == []
+            with ws(alice, paged=True) as reconnect:
+                fresh = until(reconnect, "chat_snapshot")
+                assert not any(m["id"] == "page-075" for m in fresh["messages"])
+                assert any(m["text"] == "live during pagination" for m in fresh["messages"])
+                assert next(x for x in fresh["conversations"] if x["peer"] == "carol")["unread"] == 122
+            print("PASS bounded history, stable cursors, exact unread, dispatch receipts, privacy and reconnect", flush=True)
+            # Reply to a parent outside the latest page and reject unrelated or
+            # invisible parents. Both viewers have independent visibility.
+            with ws(alice, paged=True) as reply_alice, ws(carol, paged=True) as reply_carol:
+                assert until(reply_alice, "chat_snapshot")["messageActions"] is True
+                until(reply_carol, "chat_snapshot")
+                request("POST", "/send", {"receiver":"bob","text":"wrong chat","replyTo":"page-000"}, alice, 400)
+                request("POST", "/send", {"receiver":"carol","text":"hidden","replyTo":"page-011"}, alice, 400)
+                request("POST", "/send", {"receiver":"carol","text":"deleted","replyTo":"page-010"}, alice, 400)
+                request("POST", "/send", {"receiver":"carol","text":"missing","replyTo":"missing"}, alice, 400)
+                _, created = request("POST", "/send", {"receiver":"carol","text":"quoted old message","replyTo":"page-000"}, alice, 201)
+                rid=created["id"]
+                reply=until(reply_carol,"message",lambda m:m["id"]==rid)
+                assert reply["replyTo"]=="page-000" and reply["reply"]=={"sender":"carol","text":"history 0"}
+                assert by_id(alice,rid)["reply"]["text"]=="history 0"
+                parent=by_id(carol,"page-000")
+                request("POST","/messages/edit",{"id":"page-000","text":"unauthorized"},alice,400)
+                request("POST","/messages/edit",{"id":"page-000","text":"unauthorized"},bob,400)
+                request("POST","/messages/edit",{"id":"page-000","text":"unauthenticated"},expected=401)
+                request("POST","/messages/edit",{"id":"page-010","text":"deleted"},carol,400)
+                request("POST","/messages/edit",{"id":"page-000","text":"   "},carol,400)
+                request("POST","/messages/edit",{"id":"page-000","text":"updated parent"},carol,204)
+                update=until(reply_alice,"message_edited",lambda m:m["id"]=="page-000")
+                assert update["text"]=="updated parent" and update["editedAt"]
+                edited=by_id(carol,"page-000")
+                assert edited["time"]==parent["time"] and edited["status"]==parent["status"]
+                assert by_id(alice,rid)["reply"]["text"]=="updated parent"
+                send(reply_alice,type="delete_for_me",id="page-000")
+                until(reply_alice,"delete_for_me",lambda m:m["id"]=="page-000")
+                assert not by_id(alice,rid).get("reply")
+                assert by_id(carol,rid)["reply"]["text"]=="updated parent"
+                # Carol can still reply, but Alice cannot receive hidden parent text.
+                send(reply_carol,type="message",receiver="alice",text="different projections",replyTo="page-000")
+                hidden=until(reply_alice,"message",lambda m:m["text"]=="different projections")
+                assert hidden["replyTo"]=="page-000" and not hidden.get("reply")
+                assert by_id(carol,hidden["id"])["reply"]["text"]=="updated parent"
+                send(reply_carol,type="delete_for_everyone",id="page-000")
+                until(reply_alice,"delete",lambda m:m["id"]=="page-000")
+                assert not by_id(carol,rid).get("reply")
+                request("POST","/messages/edit",{"id":"page-000","text":"restore"},carol,400)
+            with ws(alice,paged=True) as fresh:
+                final=until(fresh,"chat_snapshot")
+                assert any(m["id"]==rid and not m.get("reply") for m in final["messages"])
+                assert not any(m["id"]=="page-000" for m in final["messages"])
+            print("PASS private reply projections, sender-only edits, pagination and reconnect",flush=True)
+
+
     finally:
         proc.terminate()
         proc.wait(timeout=10)
+
+
