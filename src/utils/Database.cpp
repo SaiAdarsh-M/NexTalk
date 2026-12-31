@@ -9,8 +9,8 @@ namespace {
 class Statement {
   sqlite3_stmt* stmt = nullptr;
 public:
-  Statement(sqlite3* db, const char* sql) {
-    if (sqlite3_prepare_v2(db, sql, -1, &stmt, nullptr) != SQLITE_OK) {
+  Statement(sqlite3* db, const std::string& sql) {
+    if (sqlite3_prepare_v2(db, sql.c_str(), -1, &stmt, nullptr) != SQLITE_OK) {
       sqlite3_finalize(stmt);
       throw std::runtime_error("Database statement preparation failed");
     }
@@ -68,6 +68,17 @@ Database::~Database() { sqlite3_close(db); }
 void Database::migrate() {
   exec("CREATE TABLE IF NOT EXISTS messages (id TEXT PRIMARY KEY, sender TEXT, receiver TEXT,"
        "content TEXT, timestamp TEXT, status TEXT, deleted_for TEXT, is_deleted INTEGER DEFAULT 0);");
+  // Additive migration: existing messages have no parent or edit time.
+  bool hasReply=false,hasEdited=false;
+  {
+    Statement columns(db,"PRAGMA table_info(messages);");
+    while(columns.row()) {
+      if(columns.text(1)=="reply_to")hasReply=true;
+      if(columns.text(1)=="edited_at")hasEdited=true;
+    }
+  }
+  if(!hasReply)exec("ALTER TABLE messages ADD COLUMN reply_to TEXT;");
+  if(!hasEdited)exec("ALTER TABLE messages ADD COLUMN edited_at TEXT;");
   exec("CREATE TABLE IF NOT EXISTS user_sessions (user TEXT PRIMARY KEY, active_chat TEXT);");
   exec("CREATE TABLE IF NOT EXISTS users (name TEXT PRIMARY KEY, password_hash TEXT);");
   bool legacy = false;
@@ -296,55 +307,75 @@ std::vector<std::string> Database::getUsers() {
   while (s.row()) users.push_back(s.text(0));
   return users;
 }
+namespace {
+// Parent content is projected live, never copied into reply rows. The parent
+// must be in the same conversation AND visible to the current authenticated
+// viewer. A hidden/deleted parent cannot leak through a quoted reply.
+const std::string messageProjection =
+  "SELECT m.id,m.sender,m.receiver,m.content,m.timestamp,m.status,m.deleted_for,m.is_deleted,"
+  "m.reply_to,m.edited_at,p.sender,substr(p.content,1,160) FROM messages m "
+  "LEFT JOIN messages p ON p.id=m.reply_to AND coalesce(m.is_deleted,0)=0 AND coalesce(p.is_deleted,0)=0 "
+  "AND ((p.sender=m.sender AND p.receiver=m.receiver) OR (p.sender=m.receiver AND p.receiver=m.sender)) "
+  "AND NOT EXISTS(SELECT 1 FROM hidden_messages h WHERE h.message_id=p.id AND h.user=?1) "
+  "AND instr(','||coalesce(p.deleted_for,'')||',', ','||?1||',')=0 ";
+const std::string messageVisibility =
+  " AND NOT EXISTS(SELECT 1 FROM hidden_messages h WHERE h.message_id=m.id AND h.user=?1) "
+  "AND instr(','||coalesce(m.deleted_for,'')||',', ','||?1||',')=0 ";
+std::vector<std::string> messageRow(Statement& s) {
+  std::vector<std::string> row;
+  for(int i=0;i<12;++i)row.push_back(s.text(i));
+  return row;
+}
+}
 bool Database::insertMessage(const std::string& id, const std::string& sender,
-                             const std::string& receiver, const std::string& content) {
+                             const std::string& receiver, const std::string& content,const std::string& replyTo) {
   if (!userExists(sender) || !userExists(receiver) || sender == receiver ||
       content.empty() || content.size() > 4096 || content.find('\0') != std::string::npos) return false;
-  Statement s(db, "INSERT INTO messages(id,sender,receiver,content,timestamp,status,deleted_for,is_deleted)"
-                  " VALUES(?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),'sent','',0);");
-  s.bind(1,id); s.bind(2,sender); s.bind(3,receiver); s.bind(4,content); s.done(); return true;
+  if(!replyTo.empty()) {
+    auto parent=visibleMessage(sender,replyTo);
+    if(!parent || (*parent)[7]=="1" ||
+       !(((*parent)[1]==sender && (*parent)[2]==receiver) ||
+         ((*parent)[1]==receiver && (*parent)[2]==sender)))return false;
+  }
+  Statement s(db, "INSERT INTO messages(id,sender,receiver,content,timestamp,status,deleted_for,is_deleted,reply_to)"
+                  " VALUES(?,?,?,?,strftime('%Y-%m-%dT%H:%M:%fZ','now'),'sent','',0,?);");
+  s.bind(1,id); s.bind(2,sender); s.bind(3,receiver); s.bind(4,content);
+  if(replyTo.empty())s.bindNull(5);else s.bind(5,replyTo);
+  s.done(); return true;
+}
+bool Database::editMessage(const std::string& id,const std::string& actor,const std::string& content) {
+  if(content.empty() || content.size()>4096 || content.find('\0')!=std::string::npos ||
+     content.find_first_not_of(" \t\r\n")==std::string::npos)return false;
+  Statement s(db,"UPDATE messages AS m SET content=?3,edited_at=strftime('%Y-%m-%dT%H:%M:%fZ','now') "
+                 "WHERE m.id=?2 AND m.sender=?1 AND coalesce(m.is_deleted,0)=0"+messageVisibility);
+  s.bind(1,actor);s.bind(2,id);s.bind(3,content);s.done();
+  return sqlite3_changes(db)==1;
+}
+std::optional<std::vector<std::string>> Database::visibleMessage(const std::string& actor,const std::string& id) {
+  Statement s(db,messageProjection+"WHERE m.id=?2 AND (m.sender=?1 OR m.receiver=?1)"+messageVisibility);
+  s.bind(1,actor);s.bind(2,id);
+  if(!s.row())return std::nullopt;
+  return messageRow(s);
 }
 std::vector<std::vector<std::string>> Database::getMessages(const std::string& actor) {
-  Statement s(db, "SELECT id,sender,receiver,content,timestamp,status,deleted_for,is_deleted FROM messages m "
-                  "WHERE (sender=? OR receiver=?) AND NOT EXISTS "
-                  "(SELECT 1 FROM hidden_messages h WHERE h.message_id=m.id AND h.user=?) "
-                  "AND instr(','||coalesce(deleted_for,'')||',', ','||?||',')=0 "
-                  "ORDER BY timestamp,id;");
-  for (int i=1;i<=4;++i) s.bind(i,actor);
+  Statement s(db,messageProjection+"WHERE (m.sender=?1 OR m.receiver=?1)"+messageVisibility+"ORDER BY m.timestamp,m.id;");
+  s.bind(1,actor);
   std::vector<std::vector<std::string>> rows;
-  while (s.row()) {
-    std::vector<std::string> row;
-    for (int i=0;i<8;++i) row.push_back(s.text(i));
-    rows.push_back(std::move(row));
-  }
+  while(s.row())rows.push_back(messageRow(s));
   return rows;
 }
 Database::MessagePage Database::getMessagePage(const std::string& actor,const std::string& peer,
     const std::string& beforeTime,const std::string& beforeId,int limit) {
-  // Bound both directional index scans before merging. The stable composite
-  // key remains valid even if the cursor row is subsequently hidden/deleted.
   if(limit<1 || limit>HistoryPageSize)throw std::invalid_argument("Invalid history limit");
-  const char* first="SELECT id,sender,receiver,content,timestamp,status,deleted_for,is_deleted FROM messages m "
-                    "WHERE sender=?1 AND receiver=?2 "
-                    "AND NOT EXISTS(SELECT 1 FROM hidden_messages h WHERE h.message_id=m.id AND h.user=?3) "
-                    "AND instr(','||coalesce(deleted_for,'')||',', ','||?3||',')=0 "
-                    "ORDER BY coalesce(timestamp,'') DESC,id DESC LIMIT ?4;";
-  const char* older="SELECT id,sender,receiver,content,timestamp,status,deleted_for,is_deleted FROM messages m "
-                    "WHERE sender=?1 AND receiver=?2 "
-                    "AND NOT EXISTS(SELECT 1 FROM hidden_messages h WHERE h.message_id=m.id AND h.user=?3) "
-                    "AND instr(','||coalesce(deleted_for,'')||',', ','||?3||',')=0 "
-                    "AND (coalesce(timestamp,''),id)<(?5,?6) "
-                    "ORDER BY coalesce(timestamp,'') DESC,id DESC LIMIT ?4;";
+  std::string query=messageProjection+"WHERE m.sender=?2 AND m.receiver=?3"+messageVisibility;
+  if(!beforeId.empty())query+="AND (coalesce(m.timestamp,''),m.id)<(?5,?6) ";
+  query+="ORDER BY coalesce(m.timestamp,'') DESC,m.id DESC LIMIT ?4;";
   MessagePage page;
   auto direction=[&](const std::string& sender,const std::string& receiver) {
-    Statement s(db,beforeId.empty()?first:older);
-    s.bind(1,sender);s.bind(2,receiver);s.bind(3,actor);s.bindInt(4,limit+1);
+    Statement s(db,query);
+    s.bind(1,actor);s.bind(2,sender);s.bind(3,receiver);s.bindInt(4,limit+1);
     if(!beforeId.empty()){s.bind(5,beforeTime);s.bind(6,beforeId);}
-    while(s.row()) {
-      std::vector<std::string> row;
-      for(int i=0;i<8;++i)row.push_back(s.text(i));
-      page.rows.push_back(std::move(row));
-    }
+    while(s.row())page.rows.push_back(messageRow(s));
   };
   direction(actor,peer);direction(peer,actor);
   std::sort(page.rows.begin(),page.rows.end(),[](const auto& a,const auto& b){
@@ -401,7 +432,7 @@ bool Database::deleteForMe(const std::string& id, const std::string& actor) {
   s.bind(1,id); s.bind(2,actor); s.done(); return true;
 }
 bool Database::deleteForEveryone(const std::string& id, const std::string& actor) {
-  Statement s(db, "UPDATE messages SET content='This message was deleted',is_deleted=1 "
+  Statement s(db, "UPDATE messages SET content='This message was deleted',is_deleted=1,reply_to=NULL,edited_at=NULL "
                   "WHERE id=? AND sender=? AND is_deleted=0;");
   s.bind(1,id); s.bind(2,actor); s.done(); return sqlite3_changes(db)==1;
 }
@@ -410,4 +441,5 @@ void Database::setActiveChat(const std::string& actor, const std::string& peer) 
                   "ON CONFLICT(user) DO UPDATE SET active_chat=excluded.active_chat;");
   s.bind(1,actor); s.bind(2,peer); s.done();
 }
+
 

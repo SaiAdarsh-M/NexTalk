@@ -225,12 +225,6 @@ public:
   }
 };
 
-crow::json::wvalue message(const string& id, const string& sender, const string& receiver,
-                           const string& text, const string& status, const string& time) {
-  crow::json::wvalue msg;
-  msg["type"]="message"; msg["id"]=id; msg["sender"]=sender; msg["receiver"]=receiver;
-  msg["text"]=text; msg["status"]=status; msg["time"]=time; return msg;
-}
 // Reuse the same authenticated projections for HTTP history and the ordered
 // WebSocket snapshot. No email, session token or other user's messages enter it.
 crow::json::wvalue::list chatUsers(Database& db) {
@@ -243,6 +237,14 @@ crow::json::wvalue chatRow(const vector<string>& row) {
   obj["id"]=row[0];obj["sender"]=row[1];obj["receiver"]=row[2];
   obj["text"]=row[3];obj["time"]=row[4];obj["status"]=row[5];
   obj["deleted"]=row[7]=="1";
+  if(row[7]!="1" && !row[8].empty()) {
+    obj["replyTo"]=row[8];
+    if(!row[10].empty()) {
+      obj["reply"]["sender"]=row[10];
+      obj["reply"]["text"]=row[11];
+    }
+  }
+  if(row[7]!="1" && !row[9].empty())obj["editedAt"]=row[9];
   return obj;
 }
 crow::json::wvalue::list chatRows(const vector<vector<string>>& rows) {
@@ -266,13 +268,7 @@ crow::json::wvalue chatSummary(Database& db,const string& actor,const string& pe
   if(!page.rows.empty())summary["last"]=chatRow(page.rows.back());
   return summary;
 }
-string timestamp() {
-  time_t now = time(nullptr);
-  tm utc{};
-  gmtime_r(&now,&utc);
-  char buffer[32]; strftime(buffer,sizeof buffer,"%Y-%m-%dT%H:%M:%SZ",&utc);
-  return buffer;
-}
+
 }
 
 int main() {
@@ -353,18 +349,42 @@ int main() {
         sockets.send(row[1],receipt);sockets.send(actor,receipt);
       }
     };
-    auto sendMessage = [&](const string& actor, const string& receiver, const string& text) {
+    auto sendMessage = [&](const string& actor, const string& receiver, const string& text, const string& replyTo = "") {
       string id = auth::randomHex();
-      if (!db.insertMessage(id,actor,receiver,text)) throw BadRequest("Invalid recipient or message");
-      auto msg = message(id,actor,receiver,text,"sent",timestamp());
+      if (!db.insertMessage(id,actor,receiver,text,replyTo)) throw BadRequest("Invalid recipient, message or reply");
+      auto outgoing=db.visibleMessage(actor,id);
+      if(!outgoing)throw runtime_error("Message unavailable");
+      auto msg=chatRow(*outgoing);msg["type"]="message";
       sockets.send(actor,msg);
       if (sockets.online(receiver)) {
         db.markDelivered(id,actor);
-        msg["status"] = "delivered";
-        sockets.send(receiver,msg); sockets.send(actor,msg);
+        // Both participants see the same message but may have different
+        // visibility of its quoted parent (delete-for-me).
+        auto incoming=db.visibleMessage(receiver,id);
+        if(incoming) {
+          auto view=chatRow(*incoming);view["type"]="message";
+          sockets.send(receiver,view);
+        }
+        msg["status"]="delivered";sockets.send(actor,msg);
       }
       notifySummary(actor,receiver);notifySummary(receiver,actor);
       return id;
+    };
+    auto optionalReply = [&](const crow::json::rvalue& body) {
+      return body.has("replyTo")?field(body,"replyTo",128):string{};
+    };
+    auto editMessage = [&](const string& actor,const string& id,const string& text) {
+      auto peer=db.messagePeer(id,actor);
+      if(!peer || !db.editMessage(id,actor,text))return false;
+      for(const auto& viewer: {actor,*peer}) {
+        auto row=db.visibleMessage(viewer,id);
+        if(!row)continue;
+        crow::json::wvalue event;
+        event["type"]="message_edited";event["id"]=id;event["text"]=(*row)[3];event["editedAt"]=(*row)[9];
+        sockets.send(viewer,event);
+      }
+      notifySummary(actor,*peer);notifySummary(*peer,actor);
+      return true;
     };
 
     CROW_ROUTE(app,"/")([] { return "NexTalk backend is running"; });
@@ -617,8 +637,16 @@ int main() {
       [&](const crow::request& req, const auth::Session& s) {
         if (!limiter.allow("send:"+s.user,120)) return error(429,"Try again later");
         auto body=parse(req.body);
-        auto id=sendMessage(s.user,field(body,"receiver"),field(body,"text",4096));
+        auto id=sendMessage(s.user,field(body,"receiver"),field(body,"text",4096),optionalReply(body));
         crow::json::wvalue result; result["id"]=id; return crow::response(201,result);
+      }));
+    CROW_ROUTE(app,"/messages/edit").methods(crow::HTTPMethod::Post)(protectedRoute(
+      [&](const crow::request& req,const auth::Session& s) {
+        if(!limiter.allow("edit:"+s.user,60))return error(429,"Try again later");
+        auto body=parse(req.body);
+        if(!editMessage(s.user,field(body,"id",128),field(body,"text",4096)))
+          return error(400,"Message unavailable or cannot be edited");
+        return crow::response(204);
       }));
     CROW_ROUTE(app,"/setActiveChat").methods(crow::HTTPMethod::Post)(protectedRoute(
       [&](const crow::request& req, const auth::Session& s) {
@@ -654,6 +682,7 @@ int main() {
           // a connected client, not a read or durable client acknowledgement.
           crow::json::wvalue snapshot;
           snapshot["type"]="chat_snapshot";
+          snapshot["messageActions"]=true;
           snapshot["users"]=chatUsers(db);
           const auto& actor=s->session.user;
           if(s->paged) {
@@ -700,7 +729,7 @@ int main() {
           // Never derive the sender/actor from message payloads.
           if (type=="message") {
             if (!limiter.allow("send:"+*actor,120)) throw BadRequest("Too many messages");
-            sendMessage(*actor,field(body,"receiver"),field(body,"text",4096));
+            sendMessage(*actor,field(body,"receiver"),field(body,"text",4096),optionalReply(body));
           } else if (type=="history_page") {
             if(!sockets.paged(socket) || !limiter.allow("history:"+*actor,60))throw BadRequest("History unavailable");
             auto peer=field(body,"peer",128), beforeId=field(body,"beforeId",128);
@@ -764,4 +793,5 @@ int main() {
     return 1;
   }
 }
+
 
